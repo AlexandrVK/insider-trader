@@ -381,7 +381,7 @@ function renderLeaderboard(accts){
       const pf=a.profit_factor==null?'∞':Number(a.profit_factor).toFixed(2);
       const retCls=Number(a.return_pct)>=0?'g':'x';
       const pnlCls=Number(a.realized_pnl)>=0?'g':'x';
-      html+='<tr class="'+cls+'" onclick="selectAccount(\''+esc(a.id)+'\')">'+
+      html+='<tr class="'+cls+'" data-acct="'+esc(a.id)+'">'+
         '<td><b>'+esc(a.id)+'</b>'+badge+'</td>'+
         '<td>'+esc(a.name)+'</td>'+
         '<td>'+esc(a.weight_mode==='meta'?'авто':'ручн.')+'</td>'+
@@ -488,6 +488,10 @@ async function cmd(action){
     $('msg').textContent=d.result||d.error||'ok';
     load();
   }catch(e){$('msg').textContent='Ошибка: '+e}
+}
+const lbEl=$('lb');
+if(lbEl){
+  lbEl.addEventListener('click',e=>{const tr=e.target.closest('tr[data-acct]');if(tr&&tr.dataset.acct)selectAccount(tr.dataset.acct);});
 }
 const featsEl=$('feats');
 if(featsEl){

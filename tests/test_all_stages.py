@@ -328,7 +328,10 @@ def test_web_strict_json_sanitizes_nan_and_inf():
     assert parsed["text_keeps_word"] == "ci_lo: NaN Infinity"
 
 
-def test_web_panel_contains_tooltips_for_all_features():
+def test_web_panel_contains_tooltips_for_all_features(tmp_path):
+    import re
+    import shutil
+    import subprocess
     from bot.config import FeaturesCfg
     from bot.web import PANEL_HTML
 
@@ -340,6 +343,14 @@ def test_web_panel_contains_tooltips_for_all_features():
     assert "saveWeights(" in PANEL_HTML
     for key in FeaturesCfg().toggle_dict():
         assert f"'{key}'" in PANEL_HTML
+    # Проверка валидности встроенного JS (защита от ошибок экранирования кавычек в тройной строке)
+    m = re.search(r"<script>(.*)</script>", PANEL_HTML, re.S)
+    assert m is not None
+    if shutil.which("node"):
+        js_file = tmp_path / "panel.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        res = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+        assert res.returncode == 0, f"JS syntax error in PANEL_HTML:\n{res.stderr}"
 
 
 def test_v2_to_v3_migration_preserves_main_and_starts_new_accounts_clean(tmp_path):
