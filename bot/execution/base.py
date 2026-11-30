@@ -17,6 +17,7 @@ class OrderRequest:
     reduce_only: bool = False
     reason: str = ""
     maker_preferred: bool = False
+    account_id: str = "main"
 
 
 @dataclass

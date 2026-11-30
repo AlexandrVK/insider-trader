@@ -23,12 +23,12 @@ class ConfidenceCalibrator:
         if len(bucket) > 500:
             del bucket[:-500]
 
-    def save_to_db(self, db) -> None:
+    def save_to_db(self, db, key: str = "calibrator_bins") -> None:
         payload = {str(k): v[-500:] for k, v in self._bins.items()}
-        db.set_meta("calibrator_bins", json.dumps(payload))
+        db.set_meta(key, json.dumps(payload))
 
-    def load_from_db(self, db) -> None:
-        raw = db.get_meta("calibrator_bins")
+    def load_from_db(self, db, key: str = "calibrator_bins") -> None:
+        raw = db.get_meta(key)
         if not raw:
             return
         try:

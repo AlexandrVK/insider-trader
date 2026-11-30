@@ -255,9 +255,10 @@ async def test_timers_and_meta_rebalance_persist_across_restart(tmp_path):
     eng1._last_funding_scan_ts = now[0]
     eng1._save_timer("timer:last_funding_scan_ts", now[0])
     eng1.snapshot()
-    reb_before = db1.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance'")["n"]
-    snaps_before = db1.one("SELECT COUNT(*) AS n FROM snapshots")["n"]
-    assert reb_before == 1 and snaps_before == 1
+    reb_before = db1.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance' AND account_id='main'")["n"]
+    snaps_before = db1.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id='main'")["n"]
+    snaps_total_before = db1.one("SELECT COUNT(*) AS n FROM snapshots")["n"]
+    assert reb_before == 1 and snaps_before == 1 and snaps_total_before == len(eng1.accounts)
 
     # Компактный S3-бэкап + восстановление через 10 минут
     raw = S3SyncManager._compact_snapshot_bytes(db_path, db=db1)
@@ -279,15 +280,16 @@ async def test_timers_and_meta_rebalance_persist_across_restart(tmp_path):
 
     w2 = eng2.meta.update_weights(regime="trend")
     assert w2 == w1
-    assert db2.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance'")["n"] == reb_before
+    assert db2.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance' AND account_id='main'")["n"] == reb_before
 
     eng2.snapshot()
-    assert db2.one("SELECT COUNT(*) AS n FROM snapshots")["n"] == snaps_before
+    assert db2.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id='main'")["n"] == snaps_before
+    assert db2.one("SELECT COUNT(*) AS n FROM snapshots")["n"] == snaps_total_before
 
     # Через 3+ дня ребаланс снова срабатывает, а изменение набора стратегий сбрасывает старые веса
     now[0] += cfg.strategies.rebalance_days * 86400.0 + 10.0
     eng2.meta.update_weights(regime="trend")
-    assert db2.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance'")["n"] == reb_before + 1
+    assert db2.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='meta_rebalance' AND account_id='main'")["n"] == reb_before + 1
 
     ms_changed = MetaSelector(db2, ["ema_trend", "flat"], clock=clk)
     assert ms_changed.last_rebalance_ts == 0.0
@@ -332,7 +334,148 @@ def test_web_panel_contains_tooltips_for_all_features():
 
     assert 'id="ftip"' in PANEL_HTML
     assert "showTip(" in PANEL_HTML
+    assert 'id="acctSel"' in PANEL_HTML
+    assert 'id="lb"' in PANEL_HTML
+    assert 'id="wMode"' in PANEL_HTML
+    assert "saveWeights(" in PANEL_HTML
     for key in FeaturesCfg().toggle_dict():
         assert f"'{key}'" in PANEL_HTML
+
+
+def test_v2_to_v3_migration_preserves_main_and_starts_new_accounts_clean(tmp_path):
+    import json
+    import sqlite3
+    from bot.engine import TradingEngine
+    from bot.report import build_accounts_leaderboard
+
+    db_path = tmp_path / "legacy_v2.db"
+    con = sqlite3.connect(str(db_path))
+    con.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE candles (exchange TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, ts INTEGER NOT NULL,
+            o REAL, h REAL, l REAL, c REAL, v REAL, PRIMARY KEY (exchange, symbol, timeframe, ts));
+        CREATE TABLE orders (id TEXT PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, ts REAL, symbol TEXT, instrument TEXT,
+            side TEXT, type TEXT, qty REAL, status TEXT, strategy_id TEXT, bet_id TEXT, reason TEXT, req_json TEXT);
+        CREATE TABLE fills (id TEXT PRIMARY KEY, order_id TEXT, ts REAL, symbol TEXT, side TEXT, price REAL, qty REAL,
+            fee REAL, slippage_bps REAL, ref_price REAL, liquidity TEXT);
+        CREATE TABLE positions (id TEXT PRIMARY KEY, bet_id TEXT, strategy_id TEXT, symbol TEXT, exec_symbol TEXT,
+            cluster TEXT, instrument TEXT, side INTEGER, qty REAL, entry_px REAL, entry_ts REAL, stop_px REAL,
+            take_px REAL, margin REAL, leverage REAL, fees_paid REAL, funding_paid REAL, mae_px REAL, mfe_px REAL,
+            horizon_ts REAL, status TEXT, last_funding_ts REAL, close_ts REAL, close_px REAL, exit_reason TEXT, realized_pnl REAL);
+        CREATE TABLE portfolio_state (id INTEGER PRIMARY KEY, cash REAL, initial_capital REAL, peak_equity REAL,
+            halted INTEGER, halt_reason TEXT, paused_until REAL, pause_reason TEXT, day_start_ts REAL,
+            day_start_equity REAL, week_start_ts REAL, week_start_equity REAL, updated_ts REAL);
+        CREATE TABLE bets (id TEXT PRIMARY KEY, ts REAL, symbol TEXT, instrument TEXT, side TEXT, strategy_id TEXT,
+            strategy_version TEXT, benchmark INTEGER, ai_assisted INTEGER DEFAULT 0, signals_json TEXT, source_ids_json TEXT,
+            regime TEXT, entry_px REAL, stop_px REAL, take_px REAL, horizon_min INTEGER, qty REAL, notional REAL, fees REAL,
+            slippage_bps REAL, rationale TEXT, status TEXT, exit_px REAL, exit_ts REAL, exit_reason TEXT, pnl REAL,
+            pnl_pct REAL, mae_pct REAL, mfe_pct REAL, funding REAL);
+        CREATE TABLE rejected_signals (id TEXT PRIMARY KEY, ts REAL, strategy_id TEXT, symbol TEXT, side TEXT,
+            reasons_json TEXT, signal_json TEXT, context_json TEXT);
+        CREATE TABLE snapshots (ts REAL PRIMARY KEY, equity REAL, cash REAL, exposure REAL, drawdown REAL, strategy_pnl_json TEXT);
+        CREATE TABLE risk_events (id TEXT PRIMARY KEY, ts REAL, kind TEXT, detail_json TEXT);
+        CREATE TABLE source_evals (id TEXT PRIMARY KEY, source_id TEXT, ts REAL, symbol TEXT, direction INTEGER,
+            horizon_min INTEGER, forward_ret_pct REAL, btc_ret_pct REAL, adj_ret_pct REAL, hit INTEGER);
+        """
+    )
+    now_ts = 1_796_000_000.0
+    con.execute("INSERT INTO meta VALUES ('schema_version', '2')")
+    con.execute("INSERT INTO meta VALUES ('features_json', ?)", (json.dumps({"obi_filter": False}),))
+    con.execute(
+        "INSERT INTO portfolio_state VALUES (1, 9850.5, 10000.0, 10020.0, 0, '', 0.0, '', ?, 10000.0, ?, 10000.0, ?)",
+        (now_ts - 3600, now_ts - 86400, now_ts),
+    )
+    con.execute(
+        "INSERT INTO positions VALUES ('p1','b_open','macd_trend','BTC/USDT','BTC/USDT:USDT','c1','perp',-1,0.01,60000.0,?,62000.0,57000.0,300.0,2.0,0.3,0.0,60000.0,60000.0,?,'open',?,0.0,0.0,'',0.0)",
+        (now_ts - 1800, now_ts + 86400, now_ts - 1800),
+    )
+    con.execute(
+        "INSERT INTO bets VALUES ('b_open',?,'BTC/USDT','perp','short','macd_trend','1.0',0,1,'{}','[]','trend',60000.0,62000.0,57000.0,1440,0.01,600.0,0.3,1.0,'test','open',NULL,NULL,NULL,NULL,NULL,NULL,NULL,0.0)",
+        (now_ts - 1800,),
+    )
+    con.execute(
+        "INSERT INTO bets VALUES ('b_closed',?,'ETH/USDT','spot','long','macd_trend','1.0',0,1,'{}','[]','trend',2000.0,1900.0,2200.0,1440,0.1,200.0,0.4,1.0,'test','closed',2080.0,?,'take_profit',7.6,3.8,-0.5,4.1,0.0)",
+        (now_ts - 7200, now_ts - 3600),
+    )
+    con.execute("INSERT INTO snapshots VALUES (?, 9990.5, 9850.5, 600.0, 0.003, '{}')", (now_ts - 900,))
+    con.commit()
+    con.close()
+
+    # Открываем через v3 Database + TradingEngine
+    clk = lambda: now_ts
+    cfg = sim_settings(Settings())
+    db = Database(db_path)
+    fake = FakeExchange(seed=3, days=10, clock=clk)
+    eng = TradingEngine(cfg, db, fake, clock=clk)
+
+    # 1) main сохранил весь прогресс
+    assert len(eng.accounts) == 8
+    assert abs(eng.main.pf.cash - 9850.5) < 1e-6
+    assert "p1" in eng.main.pf.positions
+    assert eng.main.feature_enabled("obi_filter") is False
+    assert db.one("SELECT COUNT(*) AS n FROM bets WHERE account_id='main' AND status='closed'")["n"] == 1
+    assert db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id='main'")["n"] == 1
+
+    # 2) Все новые счета стартуют с чистого листа ($10,000, 0 сделок, 0 позиций, 0 снимков)
+    for aid, acct in eng.accounts.items():
+        if aid == "main":
+            continue
+        assert abs(acct.pf.cash - 10000.0) < 1e-6
+        assert len(acct.pf.positions) == 0
+        assert db.one("SELECT COUNT(*) AS n FROM bets WHERE account_id=?", (aid,))["n"] == 0
+        assert db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id=?", (aid,))["n"] == 0
+
+    # 3) Изоляция ручных настроек и весов между счетами + сохранение через S3-бэкап
+    eng.set_feature("ai_review", False, account_id="sandbox")
+    eng.set_account_weights("sandbox", "fixed", {"macd_trend": 0.7, "ema_trend": 0.3})
+    assert eng.feature_enabled("ai_review", "sandbox") is False
+    assert eng.feature_enabled("ai_review", "active_full") is True
+    assert abs(eng.accounts["sandbox"].fixed_weights["macd_trend"] - 0.7) < 1e-3
+    assert abs(eng.accounts["sandbox"].fixed_weights["ema_trend"] - 0.3) < 1e-3
+
+    lb = build_accounts_leaderboard(db, cfg)
+    assert len(lb) == 8
+    main_lb = next(x for x in lb if x["id"] == "main")
+    raw_lb = next(x for x in lb if x["id"] == "raw_algo")
+    assert main_lb["n_trades"] == 1 and raw_lb["n_trades"] == 0
+
+    raw = S3SyncManager._compact_snapshot_bytes(db_path, db=db)
+    db.close()
+
+    restored_path = tmp_path / "restored_v3.db"
+    restored_path.write_bytes(raw)
+    db2 = Database(restored_path)
+    eng2 = TradingEngine(cfg, db2, fake, clock=clk)
+    assert abs(eng2.main.pf.cash - 9850.5) < 1e-6
+    assert "p1" in eng2.main.pf.positions
+    assert eng2.feature_enabled("ai_review", "sandbox") is False
+    assert abs(eng2.accounts["sandbox"].fixed_weights["macd_trend"] - 0.7) < 1e-3
+    db2.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_account_arena_shared_feed_and_reports(tmp_path):
+    cfg = sim_settings(Settings())
+    db_path = str(tmp_path / "arena.db")
+    cfg.storage.db_path = db_path
+    db = Database(db_path)
+    eng, clk = await simulate(cfg, days=2.5, step_sec=1800, seed=11, db=db)
+    assert eng.stats["errors"] == 0
+    assert len(eng.accounts) == 8
+    # У каждого счёта свои снимки
+    for aid in eng.accounts:
+        cnt = db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id=?", (aid,))["n"]
+        assert cnt > 0
+    # Отчёт содержит сводку арены из 8 счетов
+    rep = build_report(db, cfg, str(tmp_path / "reports"), now=clk.now, account_id="raw_algo")
+    assert rep["account_id"] == "raw_algo"
+    assert len(rep["leaderboard"]) == 8
+    md_text = open(rep["paths"]["md"], encoding="utf-8").read()
+    assert "Сравнение виртуальных счетов (Арена)" in md_text
+    assert "`raw_algo`" in md_text and "`main`" in md_text
+    db.close()
+
+
 
 

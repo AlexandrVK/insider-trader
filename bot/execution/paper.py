@@ -35,14 +35,19 @@ class PaperExecutor(Executor):
         payload = json.dumps({"req": asdict(req), "result": {"status": res.status, "reject_reason": res.reject_reason,
                                                               "fills": [asdict(f) for f in res.fills]}}, ensure_ascii=False)
         with self.db.tx():
-            self.db.execute("INSERT INTO orders (id, client_id, ts, symbol, instrument, side, type, qty, status, strategy_id, "
-                            "bet_id, reason, req_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (oid, req.client_id, self.clock(), req.symbol, req.instrument, req.side, "market", req.qty,
-                             res.status, req.strategy_id, req.bet_id, res.reject_reason or req.reason, payload))
+            self.db.execute(
+                "INSERT INTO orders (id, client_id, ts, symbol, instrument, side, type, qty, status, strategy_id, "
+                "bet_id, reason, req_json, account_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (oid, req.client_id, self.clock(), req.symbol, req.instrument, req.side, "market", req.qty,
+                 res.status, req.strategy_id, req.bet_id, res.reject_reason or req.reason, payload, req.account_id),
+            )
             for f in res.fills:
-                self.db.execute("INSERT INTO fills (id, order_id, ts, symbol, side, price, qty, fee, slippage_bps, ref_price, "
-                                "liquidity) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                                (f.id, oid, f.ts, req.symbol, req.side, f.price, f.qty, f.fee, f.slippage_bps, req.ref_price, f.liquidity))
+                self.db.execute(
+                    "INSERT INTO fills (id, order_id, ts, symbol, side, price, qty, fee, slippage_bps, ref_price, "
+                    "liquidity, account_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f.id, oid, f.ts, req.symbol, req.side, f.price, f.qty, f.fee, f.slippage_bps, req.ref_price,
+                     f.liquidity, req.account_id),
+                )
 
     def _reject(self, req: OrderRequest, why: str) -> OrderResult:
         res = OrderResult("rejected", [], why)

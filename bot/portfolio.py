@@ -61,8 +61,9 @@ class Position:
 
 class Portfolio:
     def __init__(self, db: Database, initial_capital: float, allocations: Optional[dict] = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, account_id: str = "main"):
         self.db, self.clock = db, clock
+        self.account_id = account_id
         self.initial_capital = initial_capital
         self.cash = initial_capital
         self.positions: dict[str, Position] = {}
@@ -77,7 +78,7 @@ class Portfolio:
         self.load()
 
     def load(self) -> bool:
-        st = self.db.one("SELECT * FROM portfolio_state WHERE id=1")
+        st = self.db.one("SELECT * FROM portfolio_state WHERE account_id=?", (self.account_id,))
         if not st:
             return False
         self.cash, self.initial_capital, self.peak_equity = st["cash"], st["initial_capital"], st["peak_equity"]
@@ -85,21 +86,33 @@ class Portfolio:
         self.paused_until, self.pause_reason = st["paused_until"] or 0.0, st["pause_reason"] or ""
         self.day_start_ts, self.day_start_equity = st["day_start_ts"], st["day_start_equity"]
         self.week_start_ts, self.week_start_equity = st["week_start_ts"], st["week_start_equity"]
-        self.positions = {r["id"]: Position(**{k: r[k] for k in Position.__dataclass_fields__})
-                          for r in self.db.query("SELECT * FROM positions WHERE status='open'")}
-        self._closed_realized = {r["strategy_id"]: r["s"] or 0.0
-                                 for r in self.db.query("SELECT strategy_id, SUM(realized_pnl) AS s FROM positions WHERE status='closed' GROUP BY strategy_id")}
+        self.positions = {
+            r["id"]: Position(**{k: r[k] for k in Position.__dataclass_fields__})
+            for r in self.db.query("SELECT * FROM positions WHERE status='open' AND account_id=?", (self.account_id,))
+        }
+        self._closed_realized = {
+            r["strategy_id"]: r["s"] or 0.0
+            for r in self.db.query(
+                "SELECT strategy_id, SUM(realized_pnl) AS s FROM positions WHERE status='closed' AND account_id=? GROUP BY strategy_id",
+                (self.account_id,),
+            )
+        }
         return True
 
     def save(self, closed: Optional[list] = None) -> None:
         with self.db.tx():
             for p in list(self.positions.values()) + list(closed or []):
-                self.db.upsert("positions", {k: getattr(p, k) for k in Position.__dataclass_fields__})
+                row = {k: getattr(p, k) for k in Position.__dataclass_fields__}
+                row["account_id"] = self.account_id
+                self.db.upsert("positions", row)
             self.db.upsert("portfolio_state", {
-                "id": 1, "cash": self.cash, "initial_capital": self.initial_capital, "peak_equity": self.peak_equity,
-                "halted": int(self.halted), "halt_reason": self.halt_reason, "paused_until": self.paused_until,
-                "pause_reason": self.pause_reason, "day_start_ts": self.day_start_ts, "day_start_equity": self.day_start_equity,
-                "week_start_ts": self.week_start_ts, "week_start_equity": self.week_start_equity, "updated_ts": self.clock()})
+                "account_id": self.account_id, "cash": self.cash, "initial_capital": self.initial_capital,
+                "peak_equity": self.peak_equity, "halted": int(self.halted), "halt_reason": self.halt_reason,
+                "paused_until": self.paused_until, "pause_reason": self.pause_reason,
+                "day_start_ts": self.day_start_ts, "day_start_equity": self.day_start_equity,
+                "week_start_ts": self.week_start_ts, "week_start_equity": self.week_start_equity,
+                "updated_ts": self.clock(),
+            }, key="account_id")
 
     def open_position(self, *, bet_id: str, strategy_id: str, symbol: str, exec_symbol: str, cluster: str, instrument: str,
                       side: int, qty: float, px: float, fee: float, stop_px: float, take_px: float, leverage: float,

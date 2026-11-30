@@ -111,11 +111,11 @@ class MetaLabeler:
         self.train_acc = round(float((preds == yv).mean()) * 100.0, 1)
         return True
 
-    def fit_from_db(self, db: Database, limit: int = 600) -> bool:
+    def fit_from_db(self, db: Database, limit: int = 600, account_id: str = "main") -> bool:
         rows = db.query(
-            "SELECT signals_json, pnl FROM bets WHERE status='closed' AND benchmark=0 AND pnl IS NOT NULL "
+            "SELECT signals_json, pnl FROM bets WHERE status='closed' AND benchmark=0 AND pnl IS NOT NULL AND account_id=? "
             "ORDER BY exit_ts DESC LIMIT ?",
-            (limit,),
+            (account_id, limit),
         )
         X, y = [], []
         for r in reversed(rows):

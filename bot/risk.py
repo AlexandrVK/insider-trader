@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Callable
+from typing import Callable, Optional
 
-from .config import Settings
+from .config import FeaturesCfg, Settings
 from .journal import Journal
 from .models import MarketContext, RiskDecision, Signal
 from .portfolio import DAY, WEEK, Portfolio
@@ -14,8 +14,16 @@ log = logging.getLogger("bot.risk")
 
 
 class RiskEngine:
-    def __init__(self, cfg: Settings, portfolio: Portfolio, journal: Journal, clock: Callable[[], float] = time.time):
+    def __init__(
+        self,
+        cfg: Settings,
+        portfolio: Portfolio,
+        journal: Journal,
+        clock: Callable[[], float] = time.time,
+        features: Optional[FeaturesCfg] = None,
+    ):
         self.cfg, self.pf, self.journal, self.clock = cfg, portfolio, journal, clock
+        self.features = features if features is not None else cfg.features
 
     def update_state(self, prices: dict) -> dict:
         r, pf, now = self.cfg.risk, self.pf, self.clock()
@@ -28,23 +36,23 @@ class RiskEngine:
         info = {"equity": eq, "drawdown_pct": dd, "day_loss_pct": day_loss, "week_loss_pct": week_loss}
         if not pf.halted and dd >= r.max_drawdown_pct:
             pf.halted, pf.halt_reason = True, f"просадка {dd:.1f}% >= {r.max_drawdown_pct}%"
-            pf.db.log_risk_event("max_drawdown_halt", info, now)
+            pf.db.log_risk_event("max_drawdown_halt", info, now, account_id=pf.account_id)
         if day_loss >= r.daily_loss_limit_pct and pf.paused_until < pf.day_start_ts + DAY:
             pf.paused_until, pf.pause_reason = pf.day_start_ts + DAY, f"дневной лимит убытка {day_loss:.1f}%"
-            pf.db.log_risk_event("daily_loss_pause", info, now)
+            pf.db.log_risk_event("daily_loss_pause", info, now, account_id=pf.account_id)
         if week_loss >= r.weekly_loss_limit_pct and pf.paused_until < pf.week_start_ts + WEEK:
             pf.paused_until, pf.pause_reason = pf.week_start_ts + WEEK, f"недельный лимит убытка {week_loss:.1f}%"
-            pf.db.log_risk_event("weekly_loss_pause", info, now)
+            pf.db.log_risk_event("weekly_loss_pause", info, now, account_id=pf.account_id)
         return info
 
     def reset_halt(self, prices: dict | None = None) -> None:
         self.pf.halted, self.pf.halt_reason = False, ""
         self.pf.peak_equity = self.pf.equity(prices or {})
         self.pf.paused_until, self.pf.pause_reason = 0.0, ""
-        self.pf.db.log_risk_event("manual_reset", {}, self.clock())
+        self.pf.db.log_risk_event("manual_reset", {}, self.clock(), account_id=self.pf.account_id)
 
     def evaluate(self, sig: Signal, ctx: MarketContext, prices: dict) -> RiskDecision:
-        r, ex, feat, now = self.cfg.risk, self.cfg.execution, self.cfg.features, self.clock()
+        r, ex, feat, now = self.cfg.risk, self.cfg.execution, self.features, self.clock()
         pf = self.pf
         dec = RiskDecision(False, instrument=ctx.instrument)
         why = dec.reasons

@@ -107,9 +107,23 @@ function sendDailyBotReport() {
     aiResult.error = allErrors.join('\n\n') || 'Нет доступных LLM-провайдеров.';
   }
 
-  // 5. Формируем и отправляем письмо в Gmail
+  // 5. Подхватываем готовый дайджест TechRadar (если утренний триггер уже отработал)
+  const techRadarDigest = (typeof getLatestTechRadarDigestSafe_ === 'function')
+    ? getLatestTechRadarDigestSafe_()
+    : null;
+  const techRadarPlain = (typeof formatTechRadarPlain_ === 'function')
+    ? formatTechRadarPlain_(techRadarDigest)
+    : '';
+  const techRadarHtml = (typeof formatTechRadarHtml_ === 'function')
+    ? formatTechRadarHtml_(techRadarDigest)
+    : '';
+
+  // 6. Формируем и отправляем письмо в Gmail
   const alertTag = st.halted ? ' [РИСК-СТОП]' : (st.paused ? ' [ПАУЗА]' : '');
-  const subject = '[CryptoBot AI]' + alertTag + ' ' + nowStr + ' | Equity: ' + fmtNum_(st.equity) + ' | DD: ' + fmtNum_(st.drawdown_pct) + '%';
+  const radarTag = (techRadarDigest && techRadarDigest.approved && techRadarDigest.approved.length)
+    ? ' [+TechRadar: ' + techRadarDigest.approved.length + ']'
+    : '';
+  const subject = '[CryptoBot AI]' + alertTag + radarTag + ' ' + nowStr + ' | Equity: ' + fmtNum_(st.equity) + ' | DD: ' + fmtNum_(st.drawdown_pct) + '%';
   const modelLabel = aiResult.ok
     ? aiResult.model + (aiResult.fallbackNote ? ' (' + aiResult.fallbackNote + ')' : '')
     : 'нет';
@@ -118,11 +132,12 @@ function sendDailyBotReport() {
     aiResult.ok
       ? '=== ИИ-АУДИТ БОТА (' + modelLabel + ') ===\n\n' + aiResult.text
       : '=== ВНИМАНИЕ: ВСЕ ИИ-ПРОВАЙДЕРЫ НЕДОСТУПНЫ ===\n' + aiResult.error,
+    techRadarPlain,
     '\n\n=== КРАТКИЙ СТАТУС ===\n' + statusLines,
     '\n\nПолный Markdown-отчёт прикреплён во вложении (report_' + fileStamp + '.md).'
   ].join('');
 
-  const htmlBody = buildHtmlEmail_(aiResult, modelLabel, statusLines, nowStr, baseUrl);
+  const htmlBody = buildHtmlEmail_(aiResult, modelLabel, statusLines, nowStr, baseUrl, techRadarHtml);
   const mdAttachment = Utilities.newBlob(md, 'text/markdown; charset=utf-8', 'report_' + fileStamp + '.md');
 
   MailApp.sendEmail({
@@ -182,6 +197,25 @@ function buildAnalyticsContext_(data, st) {
   const trades = data.recent_trades_50 || [];
   const rejected = st.recent_rejected || [];
   const sources = data.source_ranking || [];
+  const leaderboard = data.leaderboard || st.accounts || [];
+
+  // 0. Арена виртуальных счетов (сравнение всех параллельных счетов)
+  if (leaderboard.length > 1) {
+    const lbLines = leaderboard.slice().sort(function (a, b) {
+      return (Number(b.return_pct) || 0) - (Number(a.return_pct) || 0);
+    }).map(function (a) {
+      return '- ' + a.id + ' (' + a.name + ')' + (a.enabled === false ? ' [ВЫКЛ]' : '') +
+        ' | mode=' + (a.weight_mode || 'meta') +
+        ' | eq=' + fmtNum_(a.equity) +
+        ' (' + (Number(a.return_pct) >= 0 ? '+' : '') + fmtNum_(a.return_pct) + '%)' +
+        ' | netPnL=' + fmtNum_(a.realized_pnl) +
+        ' | trades=' + (a.n_trades || 0) +
+        ' | win%=' + fmtNum_(a.win_rate) +
+        ' | PF=' + (a.profit_factor == null ? 'inf' : fmtNum_(a.profit_factor)) +
+        ' | DD=' + fmtNum_(a.max_drawdown_pct) + '%';
+    });
+    sections.push('=== АРЕНА ВИРТУАЛЬНЫХ СЧЕТОВ (СРАВНЕНИЕ КОНФИГУРАЦИЙ) ===\n' + lbLines.join('\n'));
+  }
 
   // 1. Все стратегии: веса, текущий PnL и сводная статистика
   if (strategies.length) {
@@ -424,7 +458,7 @@ function callGroqWithFallback_(apiKey, customModel, prompt) {
         payload: JSON.stringify({
           model: model,
           temperature: 0.2,
-          max_tokens: 2600,
+          max_tokens: 4096,
           messages: [
             { role: 'system', content: 'Ты — старший количественный аналитик крипто-бота. Пиши чётко, структурно и честно на русском языке.' },
             { role: 'user', content: prompt }
@@ -468,7 +502,7 @@ function callGeminiWithFallback_(apiKey, customModel, prompt) {
         headers: { 'x-goog-api-key': apiKey },
         payload: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 3000 }
+          generationConfig: { temperature: 0.2, maxOutputTokens: 4096 }
         }),
         muteHttpExceptions: true
       });
@@ -573,7 +607,7 @@ function mdToHtml_(text) {
   return out.join('\n');
 }
 
-function buildHtmlEmail_(aiResult, modelLabel, statusLines, nowStr, baseUrl) {
+function buildHtmlEmail_(aiResult, modelLabel, statusLines, nowStr, baseUrl, techRadarHtml) {
   let aiBlock = '';
   if (aiResult.ok) {
     const groqNote = aiResult.groqFailureReason
@@ -597,6 +631,7 @@ function buildHtmlEmail_(aiResult, modelLabel, statusLines, nowStr, baseUrl) {
     '<p style="margin:0 0 16px;color:#666;font-size:13px;">' + escHtml_(nowStr) + ' · ' +
     '<a href="' + escHtml_(baseUrl) + '" style="color:#0b57d0;">Открыть веб-панель</a></p>' +
     aiBlock +
+    (techRadarHtml || '') +
     '<hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0;">' +
     '<h3 style="margin:0 0 8px;font-size:14px;color:#444;">Сводка статуса</h3>' +
     '<pre style="background:#f8f9fa;border:1px solid #e5e7eb;padding:12px;border-radius:6px;font-size:12px;white-space:pre-wrap;color:#222;">' +

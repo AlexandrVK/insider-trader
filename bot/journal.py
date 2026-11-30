@@ -15,8 +15,8 @@ def _j(x) -> str:
 
 
 class Journal:
-    def __init__(self, db: Database, clock: Callable[[], float] = time.time):
-        self.db, self.clock = db, clock
+    def __init__(self, db: Database, clock: Callable[[], float] = time.time, account_id: str = "main"):
+        self.db, self.clock, self.account_id = db, clock, account_id
 
     def open_bet(self, bet_id: str, sig: Signal, dec: RiskDecision, ctx: MarketContext, entry_px: float, qty: float,
                  fee: float, slippage_bps: float) -> None:
@@ -24,12 +24,12 @@ class Journal:
         self.db.execute(
             "INSERT INTO bets (id, ts, symbol, instrument, side, strategy_id, strategy_version, benchmark, ai_assisted, "
             "signals_json, source_ids_json, regime, entry_px, stop_px, take_px, horizon_min, qty, notional, fees, "
-            "slippage_bps, rationale, status, funding) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "slippage_bps, rationale, status, funding, account_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (bet_id, self.clock(), sig.symbol, dec.instrument, sig.direction, sig.strategy_id, sig.strategy_version,
              int(sig.benchmark), int(sig.ai_assisted),
              _j({"signal": sig.model_dump(), "risk": dec.checks, "context": ctx.__dict__}),
              _j(sig.sources), sig.regime, entry_px, dec.stop_px, dec.take_px, sig.horizon_min, qty, qty * entry_px, fee,
-             slippage_bps, rationale, "open", 0.0))
+             slippage_bps, rationale, "open", 0.0, self.account_id))
 
     def close_bet(self, bet_id: str, exit_px: float, exit_ts: float, reason: str, pnl: float, notional: float, mae_pct: float,
                   mfe_pct: float, fees_total: float, funding: float) -> None:
@@ -40,16 +40,21 @@ class Journal:
 
     def reject(self, sig: Signal, reasons: list, ctx: Optional[MarketContext], checks: Optional[dict] = None) -> None:
         self.db.execute(
-            "INSERT INTO rejected_signals (id, ts, strategy_id, symbol, side, reasons_json, signal_json, context_json) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO rejected_signals (id, ts, strategy_id, symbol, side, reasons_json, signal_json, context_json, account_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (uuid.uuid4().hex, self.clock(), sig.strategy_id, sig.symbol, sig.direction, _j(reasons), _j(sig.model_dump()),
-             _j({"context": ctx.__dict__ if ctx else None, "checks": checks or {}})))
+             _j({"context": ctx.__dict__ if ctx else None, "checks": checks or {}}), self.account_id))
 
     def closed_bets(self, strategy_id: Optional[str] = None, limit: int = 1000) -> list[dict]:
         if strategy_id:
-            return self.db.query("SELECT * FROM bets WHERE status='closed' AND strategy_id=? ORDER BY exit_ts DESC LIMIT ?",
-                                 (strategy_id, limit))
-        return self.db.query("SELECT * FROM bets WHERE status='closed' ORDER BY exit_ts DESC LIMIT ?", (limit,))
+            return self.db.query(
+                "SELECT * FROM bets WHERE status='closed' AND account_id=? AND strategy_id=? ORDER BY exit_ts DESC LIMIT ?",
+                (self.account_id, strategy_id, limit),
+            )
+        return self.db.query(
+            "SELECT * FROM bets WHERE status='closed' AND account_id=? ORDER BY exit_ts DESC LIMIT ?",
+            (self.account_id, limit),
+        )
 
     def consecutive_losses(self, strategy_id: str) -> tuple[int, float]:
         n, last = 0, 0.0

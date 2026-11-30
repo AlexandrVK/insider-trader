@@ -70,8 +70,10 @@ class MetaSelector:
         rebalance_days: float = 3.0,
         recheck_days: float = 7.0,
         clock: Callable[[], float] = time.time,
+        account_id: str = "main",
     ):
         self.db = db
+        self.account_id = account_id
         self.strategy_ids = list(strategy_ids)
         self.exploration_floor = max(0.10, exploration_floor)
         self.quarantine_weight = quarantine_weight
@@ -86,9 +88,12 @@ class MetaSelector:
         self.weights: dict[str, float] = {sid: 1.0 / len(self.strategy_ids) for sid in self.strategy_ids}
         self._load_state()
 
+    def _mkey(self, key: str) -> str:
+        return key if self.account_id == "main" else f"acct:{self.account_id}:{key}"
+
     def _load_state(self) -> None:
-        raw_ts = self.db.get_meta("meta_last_rebalance_ts")
-        raw_w = self.db.get_meta("meta_weights_json")
+        raw_ts = self.db.get_meta(self._mkey("meta_last_rebalance_ts"))
+        raw_w = self.db.get_meta(self._mkey("meta_weights_json"))
         if not raw_ts or not raw_w:
             return
         try:
@@ -112,8 +117,8 @@ class MetaSelector:
         reg_out: dict[str, list[float]] = {sid: [] for sid in self.strategy_ids}
         all_out: dict[str, list[float]] = {sid: [] for sid in self.strategy_ids}
         rows = self.db.query(
-            "SELECT strategy_id, pnl_pct, regime FROM bets WHERE status='closed' ORDER BY exit_ts DESC LIMIT ?",
-            (lookback * len(self.strategy_ids),),
+            "SELECT strategy_id, pnl_pct, regime FROM bets WHERE status='closed' AND account_id=? ORDER BY exit_ts DESC LIMIT ?",
+            (self.account_id, lookback * len(self.strategy_ids)),
         )
         for r in reversed(rows):
             sid = r["strategy_id"]
@@ -152,7 +157,7 @@ class MetaSelector:
 
             arr = np.asarray(rets, dtype=float)
             std = float(np.std(arr, ddof=1)) or 1.0
-            meta_key = f"cusum_degraded_since:{sid}"
+            meta_key = self._mkey(f"cusum_degraded_since:{sid}")
             prev_deg = float(self.db.get_meta(meta_key, "0") or 0.0)
             st.cusum.reset()
             for x in arr[-20:]:
@@ -209,7 +214,9 @@ class MetaSelector:
         new_w = {k: round(v / s_tot, 4) for k, v in new_w.items()}
         self.weights = new_w
         self.last_rebalance_ts = now
-        self.db.set_meta("meta_last_rebalance_ts", str(now))
-        self.db.set_meta("meta_weights_json", json.dumps(new_w, ensure_ascii=False))
-        self.db.log_risk_event("meta_rebalance", {"regime": regime, "weights": new_w, "reasons": reasons}, now)
+        self.db.set_meta(self._mkey("meta_last_rebalance_ts"), str(now))
+        self.db.set_meta(self._mkey("meta_weights_json"), json.dumps(new_w, ensure_ascii=False))
+        self.db.log_risk_event(
+            "meta_rebalance", {"regime": regime, "weights": new_w, "reasons": reasons}, now, account_id=self.account_id
+        )
         return dict(self.weights)

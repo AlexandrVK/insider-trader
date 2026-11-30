@@ -1,7 +1,8 @@
 """Веб-панель состояния бота на aiohttp:
 - GET/HEAD /health и GET /favicon.ico — без пароля (для Render и UptimeRobot);
 - Локально (не Render): авторизация полностью отключена (слушаем только 127.0.0.1);
-- На Render: форма входа /login с ОДНИМ полем пароля (без логина) и подписанной cookie-сессией (как в insider-trade)."""
+- На Render: форма входа /login с ОДНИМ полем пароля (без логина) и подписанной cookie-сессией (как в insider-trade);
+- Поддержка арены виртуальных счетов: выпадающий список, лидерборд, per-account модули и ручные веса стратегий."""
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +10,7 @@ import collections
 import hashlib
 import hmac
 import html
+import inspect
 import json
 import logging
 import math
@@ -40,6 +42,18 @@ def _sanitize_json(obj: Any) -> Any:
 def _strict_json_dumps(obj: Any) -> str:
     return json.dumps(_sanitize_json(obj), ensure_ascii=False, allow_nan=False)
 
+
+def _call_with_account(fn: Callable, account_id: str, *args):
+    """Вызывает коллбэк, передавая account_id, если функция принимает его."""
+    sig = inspect.signature(fn)
+    if "account_id" in sig.parameters:
+        return fn(*args, account_id=account_id)
+    params = list(sig.parameters.values())
+    if len(params) > len(args):
+        return fn(*args, account_id)
+    return fn(*args)
+
+
 ICON_SVG = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
     "<rect width='32' height='32' rx='6' fill='#111'/>"
@@ -68,20 +82,33 @@ button{background:#2a6;border:0;cursor:pointer;font-weight:600}
 PANEL_HTML = """<!doctype html><html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="/favicon.ico" type="image/svg+xml">
-<title>Crypto Bot (Paper)</title>
+<title>Crypto Bot (Paper Arena)</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#ddd;margin:0;padding:16px;max-width:1150px;margin:auto}
+body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#ddd;margin:0;padding:16px;max-width:1200px;margin:auto}
 h1{font-size:18px;margin:0 0 12px}h2{font-size:15px;margin:22px 0 8px;color:#9ab}
 .cards{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .c{background:#1c1c1c;padding:10px 14px;border-radius:6px;min-width:125px;border:1px solid #262626}
 .c b{display:block;font-size:17px;color:#fff}.c span{font-size:12px;color:#888}
 button,a.b{background:#2a3a4a;color:#fff;border:0;padding:8px 12px;border-radius:4px;cursor:pointer;margin:2px;font-size:13px;text-decoration:none;display:inline-block}
 button:hover,a.b:hover{background:#364b60}button.r{background:#6a2a2a}button.r:hover{background:#823333}
+button.ok{background:#246a44}button.ok:hover{background:#2e8455}
 table{border-collapse:collapse;width:100%;font-size:12px;background:#161616;border-radius:6px;overflow:hidden}
 td,th{border-bottom:1px solid #262626;padding:6px 8px;text-align:left}th{color:#888;background:#1c1c1c}
 .g{color:#5c5}.x{color:#e55}.m{color:#888}
 .w{background:#4a3a10;padding:8px 12px;border-radius:4px;font-size:13px;margin-bottom:10px}
 .t{overflow-x:auto}
+.acct-bar{background:#171d24;border:1px solid #2c3e52;border-radius:8px;padding:12px 14px;margin:10px 0 14px}
+.acct-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.acct-row label{font-size:13px;color:#9cf;font-weight:600}
+.acct-row select{flex:1;min-width:260px;max-width:560px;padding:8px 10px;border-radius:5px;border:1px solid #3c546e;background:#0e1319;color:#fff;font-size:13px;font-weight:600}
+.acct-desc{margin-top:6px;font-size:12px;color:#aeb9c6}
+.acct-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#ddd;cursor:pointer;background:#1d2834;padding:6px 10px;border-radius:5px;border:1px solid #2d3f54}
+.acct-toggle input{accent-color:#2ecc71;width:15px;height:15px;cursor:pointer}
+.lb-row{cursor:pointer}.lb-row:hover{background:#1f2833}.lb-active{background:#1e3044 !important}
+.wbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:6px 0 8px;font-size:12px;background:#161616;padding:8px 10px;border-radius:6px;border:1px solid #262626}
+.wbar select{padding:5px 8px;border-radius:4px;border:1px solid #3c546e;background:#0e1319;color:#fff;font-size:12px}
+.winp{width:68px;padding:4px 6px;border-radius:4px;border:1px solid #38495c;background:#0f141a;color:#fff;font-size:12px;text-align:right}
+.winp:disabled{opacity:.45;cursor:not-allowed}
 .fg{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;margin-bottom:12px}
 .fi{background:#161616;border:1px solid #262626;border-radius:6px;padding:8px 10px;display:flex;gap:8px;align-items:flex-start;cursor:pointer;position:relative}
 .fi:hover{border-color:#4b6584;background:#1a2028}
@@ -89,6 +116,7 @@ td,th{border-bottom:1px solid #262626;padding:6px 8px;text-align:left}th{color:#
 .fi>div{flex:1;min-width:0}
 .fi b{font-size:13px;color:#eee;display:block;padding-right:18px}.fi small{font-size:11px;color:#888;display:block;margin-top:2px}
 .tag{display:inline-block;font-size:10px;padding:1px 5px;border-radius:3px;margin-right:4px;background:#243447;color:#9cf}
+.tag-off{background:#472424;color:#f99}
 .q{position:absolute;top:7px;right:8px;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;font-size:11px;font-weight:700;background:#243447;color:#9cf}
 #ftip{position:fixed;z-index:9999;display:none;pointer-events:none;max-width:360px;background:#0d141c;color:#e6edf3;border:1px solid #3b5570;border-radius:8px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.65);font-size:12px;line-height:1.45}
 #ftip .ft-h{font-weight:700;color:#fff;margin-bottom:4px;font-size:13px}
@@ -96,25 +124,54 @@ td,th{border-bottom:1px solid #262626;padding:6px 8px;text-align:left}th{color:#
 #ftip .ft-p{margin:4px 0;color:#d0d7de}
 #ftip .ft-off{margin-top:6px;padding-top:6px;border-top:1px solid #243447;color:#f2cc60;font-size:11px}
 </style></head><body>
-<h1>Autonomous Crypto Bot v__VERSION__ <small class="m">· paper (виртуальный счёт 24/7)</small></h1>
+<h1>Autonomous Crypto Bot v__VERSION__ <small class="m">· paper arena (виртуальные счета 24/7)</small></h1>
 __WARN__
-<div class="cards" id="cards"></div>
 <p>
   <button id="bp" onclick="cmd(S.paused?'resume':'pause')">Пауза</button>
   <button onclick="cmd('backup')">Бэкап в S3</button>
-  <button class="r" onclick="if(confirm('Сбросить риск-стоп и паузу?'))cmd('reset_halt')">Сброс риск-стопа</button>
-  <a class="b" href="/report">Отчёт (MD/HTML)</a>
-  <a class="b" href="/analytics.json" download>Скачать JSON</a>
-  <a class="b" href="/api/agent/report" download>Отчёт API (JSON)</a>
+  <button class="r" onclick="if(confirm('Сбросить риск-стоп и паузу для выбранного счёта?'))cmd('reset_halt')">Сброс риск-стопа</button>
+  <a class="b" id="lnkReport" href="/report">Отчёт (MD/HTML)</a>
+  <a class="b" id="lnkJson" href="/analytics.json" download>Скачать JSON</a>
+  <a class="b" id="lnkApi" href="/api/agent/report" download>Отчёт API (JSON)</a>
   <button onclick="load()">Обновить</button>
   __LOGOUT__
   <span id="msg" class="m" style="margin-left:8px"></span>
 </p>
 
-<h2>Технологии и модули (вкл/выкл · наведите для справки)</h2><div class="fg" id="feats"></div>
+<div class="acct-bar">
+  <div class="acct-row">
+    <label for="acctSel">Виртуальный счёт:</label>
+    <select id="acctSel" onchange="selectAccount(this.value)"></select>
+    <label class="acct-toggle" title="Включить или отключить торговлю для выбранного виртуального счёта">
+      <input type="checkbox" id="acctEnabled" onchange="toggleAccountEnabled(this.checked)">
+      <span>Счёт активен</span>
+    </label>
+  </div>
+  <div class="acct-desc" id="acctDesc"></div>
+</div>
+
+<div class="cards" id="cards"></div>
+
+<h2>Сравнение виртуальных счетов (Арена · кликните строку для переключения)</h2>
+<div class="t" id="lb"></div>
+
+<h2>Технологии и модули выбранного счёта (вкл/выкл · наведите для справки)</h2><div class="fg" id="feats"></div>
 <div id="ftip" role="tooltip"></div>
+
+<h2>Веса стратегий и PnL выбранного счёта</h2>
+<div class="wbar">
+  <span>Режим весов:</span>
+  <select id="wMode" onchange="onWeightModeChange()">
+    <option value="meta">Авто (MetaSelector)</option>
+    <option value="fixed">Ручные веса (%)</option>
+  </select>
+  <button class="ok" id="btnSaveW" onclick="saveWeights()">Сохранить веса</button>
+  <button id="btnEqualW" onclick="fillEqualWeights()">Равные (активные)</button>
+  <span id="wSum" class="m"></span>
+</div>
+<div class="t" id="strats"></div>
+
 <h2>Открытые позиции</h2><div class="t" id="pos"></div>
-<h2>Веса стратегий (Мета-селектор) и PnL</h2><div class="t" id="strats"></div>
 <h2>Последние закрытые сделки</h2><div class="t" id="trades"></div>
 <h2>Последние отклонённые сигналы</h2><div class="t" id="rej"></div>
 <h2>События риск-контура</h2><div class="t" id="ev"></div>
@@ -126,6 +183,7 @@ const tm=t=>t?new Date(t*1000).toLocaleString():'-';
 const tbl=(h,rows)=>'<table><tr>'+h.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr>'+
   (rows.length?rows.map(r=>'<tr>'+r.map(x=>'<td>'+(x&&x.h?x.h:esc(x))+'</td>').join('')+'</tr>').join(''):'<tr><td colspan="'+h.length+'" class="m">нет данных</td></tr>')+'</table>';
 const pn=v=>({h:'<span class="'+(Number(v)>=0?'g':'x')+'">'+esc(Number(v).toFixed(2))+'</span>'});
+const pnp=v=>({h:'<span class="'+(Number(v)>=0?'g':'x')+'">'+(Number(v)>=0?'+':'')+esc(Number(v).toFixed(2))+'%</span>'});
 
 const FEAT_META=[
   ['regime_gating','A','Режимный фильтр','Трендовые в trend/high_vol, RSI/BB только в flat',
@@ -138,7 +196,7 @@ const FEAT_META=[
    'Если выключить: вырастет число входов и расход ИИ-запросов, но появятся сделки против 4-часового тренда.'],
   ['trailing_stop','A','Безубыток + Chandelier','Перевод в БУ (+1.5 ATR), 50% TP и трейлинг-стоп',
    'Breakeven + Partial TP + Chandelier Trailing Stop',
-   'При движении позиции в плюс на +1.5 ATR переводит стоп в безубыток, фиксирует 50% объёма и ведёт остаток скользящим стопом Chandelier.',
+   'При движении позиции в плюс на +1.5 ATR переводит стоп в безубыток (+0.25% спот / +0.15% перп), фиксирует 50% объёма и ведёт остаток скользящим стопом Chandelier.',
    'Если выключить: позиции будут закрываться только по исходным жёстким стопу и тейку без частичной фиксации.'],
   ['fee_edge_filter','A','Фильтр комиссий ≥3x','Отсев сделок с малым потенциалом к издержкам',
    'Fee-to-Edge Filter — отношение потенциала сделки к комиссиям и спреду',
@@ -174,12 +232,12 @@ const FEAT_META=[
    'Если выключить: ML-фильтрация и скейлинг не включатся даже после накопления 40 сделок.'],
   ['ai_review','ИИ','ИИ-аналитики (LLM)','Каскад Groq → AnyModel → OpenRouter → лексикон',
    'AI Multi-Analyst Review — 4 ИИ-аналитика (News, Macro, On-chain, Risk Critic)',
-   'Прогоняет каждый сигнал (кроме random_benchmark) через каскад LLM и агрегатор; может скорректировать уверенность или наложить вето (ai_veto_or_conflict).',
-   'Если выключить: бот переходит на чистую алгоритмическую торговлю без запросов к LLM и обновления RSS.'],
+   'Прогоняет каждый сигнал (кроме random_benchmark) через каскад LLM (единый кэш на все счета) и агрегатор; может скорректировать уверенность или наложить вето.',
+   'Если выключить: этот счёт переходит на чистую алгоритмическую торговлю без ИИ-вето.'],
   ['copytrading','Copy','Hyperliquid Копитрейдинг','Согласованные входы топ-трейдеров Hyperliquid',
    'Hyperliquid Copytrading — многооконный отбор и копирование топ-трейдеров',
    'Раз в сутки отбирает до 10 устойчивых трейдеров (week/month/allTime) и раз в минуту проверяет их позиции; при согласованном входе ≥2 трейдеров шлёт сигнал в риск-контур.',
-   'Если выключить: мониторинг лидерборда и позиций Hyperliquid полностью останавливается.']
+   'Если выключить: этот счёт игнорирует сигналы копитрейдинга Hyperliquid.']
 ];
 const FEAT_MAP=Object.fromEntries(FEAT_META.map(x=>[x[0],x]));
 let tipKey='';
@@ -205,30 +263,172 @@ function showTip(k,ev){
 function hideTip(){tipKey='';const t=$('ftip');if(t)t.style.display='none';}
 
 let S={};
-async function toggleFeat(k,el){
-  $('msg').textContent='Сохраняю '+k+'…';
+const urlAcct=new URLSearchParams(location.search).get('account');
+let curAccount=urlAcct||localStorage.getItem('cb_account')||'main';
+let weightsDirty=false;
+
+function updateLinks(){
+  const q='?account='+encodeURIComponent(curAccount);
+  $('lnkReport').href='/report'+q;
+  $('lnkJson').href='/analytics.json'+q;
+  $('lnkApi').href='/api/agent/report'+q;
+}
+function selectAccount(aid){
+  if(!aid)return;
+  curAccount=aid;
+  weightsDirty=false;
+  try{localStorage.setItem('cb_account',aid);}catch(e){}
+  updateLinks();
+  load();
+}
+async function toggleAccountEnabled(enabled){
+  $('msg').textContent='Обновляю статус счёта…';
   try{
-    const r=await fetch('/api/features',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},body:JSON.stringify({feature:k,enabled:el.checked})});
+    const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},
+      body:JSON.stringify({action:'toggle_account',account_id:curAccount,enabled})});
+    if(r.status===401){location='/login';return}
+    const d=await r.json();
+    $('msg').textContent=d.result||d.error||'ok';
+    load();
+  }catch(e){$('msg').textContent='Ошибка: '+e}
+}
+async function toggleFeat(k,el){
+  $('msg').textContent='Сохраняю '+k+' для '+curAccount+'…';
+  try{
+    const r=await fetch('/api/features',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},
+      body:JSON.stringify({account_id:curAccount,feature:k,enabled:el.checked})});
     if(r.status===401){location='/login';return}
     const d=await r.json();
     if(!r.ok){el.checked=!el.checked;$('msg').textContent=d.error||'ошибка';return}
-    $('msg').textContent=k+': '+(el.checked?'включено':'выключено');
+    $('msg').textContent='['+curAccount+'] '+k+': '+(el.checked?'включено':'выключено');
     load();
   }catch(e){el.checked=!el.checked;$('msg').textContent='Ошибка: '+e}
 }
+function updateWeightSum(){
+  const mode=$('wMode').value;
+  const inputs=[...document.querySelectorAll('.winp')];
+  inputs.forEach(inp=>{inp.disabled=(mode!=='fixed');});
+  if(mode!=='fixed'){
+    $('wSum').textContent='MetaSelector рассчитывает веса автоматически (каждые 3 дня)';
+    return;
+  }
+  const sum=inputs.reduce((a,inp)=>a+(Number(inp.value)||0),0);
+  $('wSum').textContent='Сумма: '+sum.toFixed(1)+'% (при сохранении нормализуется к 100%)';
+}
+function onWeightModeChange(){
+  weightsDirty=true;
+  updateWeightSum();
+}
+function fillEqualWeights(){
+  $('wMode').value='fixed';
+  weightsDirty=true;
+  document.querySelectorAll('.winp').forEach(inp=>{
+    const sid=inp.dataset.sid;
+    inp.value=(sid==='flat')?'0':(sid==='random_benchmark'?'4':'12');
+  });
+  updateWeightSum();
+}
+async function saveWeights(){
+  const mode=$('wMode').value;
+  const weights={};
+  document.querySelectorAll('.winp').forEach(inp=>{
+    weights[inp.dataset.sid]=Math.max(0,Number(inp.value)||0)/100.0;
+  });
+  $('msg').textContent='Сохраняю веса для '+curAccount+'…';
+  try{
+    const r=await fetch('/api/weights',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},
+      body:JSON.stringify({account_id:curAccount,weight_mode:mode,weights})});
+    if(r.status===401){location='/login';return}
+    const d=await r.json();
+    if(!r.ok){$('msg').textContent=d.error||'ошибка сохранения весов';return}
+    weightsDirty=false;
+    $('msg').textContent='['+curAccount+'] веса сохранены ('+mode+')';
+    load();
+  }catch(e){$('msg').textContent='Ошибка: '+e}
+}
+function renderStrategies(){
+  const aa=S.active_account||{};
+  const mode=aa.weight_mode||'meta';
+  if(!weightsDirty){
+    $('wMode').value=mode;
+  }
+  const curMode=$('wMode').value;
+  const rows=(S.strategies||[]).map(x=>{
+    const fw=x.fixed_weight!=null?x.fixed_weight:x.weight;
+    const pct=(Number(fw||0)*100).toFixed(1);
+    return [
+      x.id,
+      (Number(x.weight||0)*100).toFixed(1)+'%',
+      {h:'<input class="winp" type="number" min="0" max="100" step="1" data-sid="'+esc(x.id)+'" value="'+esc(pct)+'" '+(curMode!=='fixed'?'disabled':'')+' oninput="weightsDirty=true;updateWeightSum()">'},
+      pn(x.pnl)
+    ];
+  });
+  if(!weightsDirty){
+    $('strats').innerHTML=tbl(['Стратегия','Активный вес %','Ручной вес %','PnL $'],rows);
+    updateWeightSum();
+  }
+}
+function renderLeaderboard(accts){
+  const sorted=[...(accts||[])].sort((a,b)=>(b.return_pct-a.return_pct)||a.id.localeCompare(b.id));
+  const hdr=['Счёт','Название','Режим','Капитал $','Доход %','Net PnL $','Сделок','Win%','PF','Max DD%','Поз.'];
+  let html='<table><tr>'+hdr.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr>';
+  if(!sorted.length){
+    html+='<tr><td colspan="'+hdr.length+'" class="m">нет данных</td></tr>';
+  }else{
+    for(const a of sorted){
+      const cls='lb-row'+(a.id===curAccount?' lb-active':'');
+      const badge=a.enabled?'':' <span class="tag tag-off">ВЫКЛ</span>';
+      const pf=a.profit_factor==null?'∞':Number(a.profit_factor).toFixed(2);
+      const retCls=Number(a.return_pct)>=0?'g':'x';
+      const pnlCls=Number(a.realized_pnl)>=0?'g':'x';
+      html+='<tr class="'+cls+'" onclick="selectAccount(\''+esc(a.id)+'\')">'+
+        '<td><b>'+esc(a.id)+'</b>'+badge+'</td>'+
+        '<td>'+esc(a.name)+'</td>'+
+        '<td>'+esc(a.weight_mode==='meta'?'авто':'ручн.')+'</td>'+
+        '<td>'+Number(a.equity||0).toFixed(2)+'</td>'+
+        '<td><span class="'+retCls+'">'+(Number(a.return_pct)>=0?'+':'')+Number(a.return_pct||0).toFixed(2)+'%</span></td>'+
+        '<td><span class="'+pnlCls+'">'+Number(a.realized_pnl||0).toFixed(2)+'</span></td>'+
+        '<td>'+esc(a.n_trades||0)+'</td>'+
+        '<td>'+Number(a.win_rate||0).toFixed(1)+'%</td>'+
+        '<td>'+esc(pf)+'</td>'+
+        '<td>'+Number(a.max_drawdown_pct||0).toFixed(2)+'%</td>'+
+        '<td>'+esc(a.open_positions||0)+'</td></tr>';
+    }
+  }
+  html+='</table>';
+  $('lb').innerHTML=html;
+}
 async function load(){
   try{
-    const r=await fetch('/api/status',{headers:{'X-Requested-With':'fetch'}});
+    updateLinks();
+    const r=await fetch('/api/status?account='+encodeURIComponent(curAccount),{headers:{'X-Requested-With':'fetch'}});
     if(r.status===401){location='/login';return}
     if(!r.ok)return;
     S=await r.json();
+    if(S.account_id)curAccount=S.account_id;
+
+    // Выпадающий список виртуальных счетов
+    const accts=S.accounts||[];
+    const sel=$('acctSel');
+    sel.innerHTML=accts.map(a=>{
+      const ret=(Number(a.return_pct)>=0?'+':'')+Number(a.return_pct||0).toFixed(2)+'%';
+      const off=a.enabled?'':' [ВЫКЛ]';
+      return '<option value="'+esc(a.id)+'"'+(a.id===curAccount?' selected':'')+'>'+
+        esc(a.name)+' ('+ret+', '+(a.n_trades||0)+' сд.)'+off+'</option>';
+    }).join('');
+    const aa=S.active_account||{};
+    $('acctEnabled').checked=aa.enabled!==false;
+    $('acctDesc').textContent=(aa.description||'')+(aa.weight_mode?' · Режим весов: '+(aa.weight_mode==='meta'?'Авто MetaSelector':'Ручные веса'):'');
+
+    renderLeaderboard(accts);
+
     const eq=S.equity??0, init=S.initial_capital??10000;
     const ret=((eq/init-1)*100).toFixed(2);
-    const stText=S.halted?'РИСК-СТОП':S.paused?'ПАУЗА':(S.phase||'работает');
+    const stText=S.halted?'РИСК-СТОП':S.paused?'ПАУЗА':(aa.enabled===false?'ВЫКЛ':(S.phase||'работает'));
     const s3=S.s3||{};
     const s3Text=s3.enabled?('S3: '+s3.saves+' ('+s3.uploaded_mb+' MB)'):'Локально';
     const ai=S.ai||{};
-    const aiText=ai.last_provider?(ai.last_provider+' ('+ai.llm_ok+' ok)'):('локально');
+    const aiText=ai.enabled?(ai.last_provider?(ai.last_provider+' ('+ai.llm_ok+' ok)'):'вкл (локально)'):'выкл для счёта';
     const ml=S.ml||{};
     const mlText=ml.active?('активен ('+ml.train_acc_pct+'%)'):('сбор '+Number(ml.samples||0)+'/'+Number(ml.min_trades||40));
     const vt=S.vol_targeting||{};
@@ -258,13 +458,11 @@ async function load(){
       return '<label class="fi" data-tip="'+esc(k)+'"><input type="checkbox" data-feat="'+esc(k)+'" '+(on?'checked':'')+' onchange="toggleFeat(this.dataset.feat,this)"><div><b><span class="tag">'+esc(st)+'</span>'+esc(name)+'</b><small>'+esc(desc)+'</small></div><span class="q" aria-hidden="true">?</span></label>';
     }).join('');
 
+    renderStrategies();
+
     $('pos').innerHTML=tbl(
       ['Символ','Инстр.','Сторона','Стратегия','Вход','Текущая','Стоп','Тейк','uPnL $','Открыта'],
       (S.open_positions||[]).map(p=>[p.symbol,p.instrument,p.side,p.strategy_id,p.entry_px,p.mark_px,p.stop_px,p.take_px||'-',pn(p.upnl),tm(p.entry_ts)])
-    );
-    $('strats').innerHTML=tbl(
-      ['Стратегия','Вес %','PnL $'],
-      (S.strategies||[]).map(x=>[x.id,(x.weight*100).toFixed(1)+'%',pn(x.pnl)])
     );
     $('trades').innerHTML=tbl(
       ['Закрыта','Символ','Сторона','Стратегия','Вход','Выход','PnL $','Комиссии','Причина'],
@@ -283,7 +481,8 @@ async function load(){
 async function cmd(action){
   $('msg').textContent='Выполняю…';
   try{
-    const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},body:JSON.stringify({action})});
+    const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'fetch'},
+      body:JSON.stringify({action,account_id:curAccount})});
     if(r.status===401){location='/login';return}
     const d=await r.json();
     $('msg').textContent=d.result||d.error||'ok';
@@ -303,13 +502,14 @@ setInterval(()=>{if(!document.hidden)load()},30000);
 
 async def run_web_server(
     stop: asyncio.Event,
-    status_fn: Callable[[], dict],
-    report_fn: Callable[[], str],
-    cmd_fn: Optional[Callable[[str], str]] = None,
+    status_fn: Callable[..., dict],
+    report_fn: Callable[..., str],
+    cmd_fn: Optional[Callable[..., str]] = None,
     host: Optional[str] = None,
     port: Optional[int] = None,
-    feature_fn: Optional[Callable[[str, bool], dict]] = None,
-    agent_report_fn: Optional[Callable[[], dict]] = None,
+    feature_fn: Optional[Callable[..., dict]] = None,
+    agent_report_fn: Optional[Callable[..., dict]] = None,
+    weights_fn: Optional[Callable[..., dict]] = None,
 ) -> None:
     render = is_render()
     bind_host = host or ("0.0.0.0" if render else "127.0.0.1")
@@ -367,6 +567,9 @@ async def run_web_server(
         all_fails[:] = [t for t in all_fails if now - t < 900]
         return len(fails[ip]) >= 5 or len(all_fails) >= 30
 
+    def _req_account(req: web.Request) -> str:
+        return (req.query.get("account") or "main").strip() or "main"
+
     app = web.Application()
 
     async def handle_health(_req: web.Request) -> web.Response:
@@ -419,14 +622,16 @@ async def run_web_server(
     async def handle_status(req: web.Request) -> web.Response:
         if locked or not _authed(req):
             return web.json_response({"error": "unauthorized"}, status=401)
-        return web.json_response(status_fn(), dumps=_strict_json_dumps)
+        aid = _req_account(req)
+        return web.json_response(_call_with_account(status_fn, aid), dumps=_strict_json_dumps)
 
     async def handle_analytics(req: web.Request) -> web.Response:
         if locked or not _authed(req):
             return web.json_response({"error": "unauthorized"}, status=401)
-        stamp = time.strftime("analytics_%Y%m%d_%H%M.json", time.gmtime())
+        aid = _req_account(req)
+        stamp = time.strftime(f"analytics_{aid}_%Y%m%d_%H%M.json", time.gmtime())
         return web.json_response(
-            status_fn(),
+            _call_with_account(status_fn, aid),
             headers={"Content-Disposition": f'attachment; filename="{stamp}"'},
             dumps=_strict_json_dumps,
         )
@@ -440,8 +645,30 @@ async def run_web_server(
             return web.json_response({"error": "feature toggles disabled"}, status=400)
         try:
             body = await req.json()
-            state = await asyncio.to_thread(feature_fn, str(body.get("feature", "")), bool(body.get("enabled", False)))
-            return web.json_response({"features": state})
+            aid = str(body.get("account_id") or "main").strip() or "main"
+            state = await asyncio.to_thread(
+                _call_with_account, feature_fn, aid, str(body.get("feature", "")), bool(body.get("enabled", False))
+            )
+            return web.json_response({"account_id": aid, "features": state})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def handle_weights(req: web.Request) -> web.Response:
+        if locked or not _authed(req):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if req.headers.get("X-Requested-With") != "fetch":
+            return web.json_response({"error": "forbidden"}, status=403)
+        if not weights_fn:
+            return web.json_response({"error": "weights editing disabled"}, status=400)
+        try:
+            body = await req.json()
+            aid = str(body.get("account_id") or "main").strip() or "main"
+            mode = str(body.get("weight_mode") or "fixed").strip()
+            weights = body.get("weights")
+            if weights is not None and not isinstance(weights, dict):
+                raise ValueError("weights должен быть словарём")
+            res = await asyncio.to_thread(weights_fn, aid, mode, weights)
+            return web.json_response({"account_id": aid, **res})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
 
@@ -456,11 +683,12 @@ async def run_web_server(
                 fails[ip].append(time.time())
                 all_fails.append(time.time())
             return web.json_response({"error": "unauthorized"}, status=401)
+        aid = _req_account(req)
         if agent_report_fn:
-            data = await asyncio.to_thread(agent_report_fn)
+            data = await asyncio.to_thread(_call_with_account, agent_report_fn, aid)
         else:
-            md = await asyncio.to_thread(report_fn)
-            data = {"status": status_fn(), "report_markdown": md}
+            md = await asyncio.to_thread(_call_with_account, report_fn, aid)
+            data = {"status": _call_with_account(status_fn, aid), "report_markdown": md}
         if req.path.endswith(".md"):
             return web.Response(text=str(data.get("report_markdown", "")), content_type="text/markdown", charset="utf-8")
         return web.json_response(data, dumps=_strict_json_dumps)
@@ -474,7 +702,15 @@ async def run_web_server(
             return web.json_response({"error": "commands disabled"}, status=400)
         try:
             body = await req.json()
-            res = await asyncio.to_thread(cmd_fn, str(body.get("action", "")))
+            action = str(body.get("action", ""))
+            aid = str(body.get("account_id") or "main").strip() or "main"
+            sig = inspect.signature(cmd_fn)
+            if "extra" in sig.parameters:
+                res = await asyncio.to_thread(cmd_fn, action, aid, body)
+            elif "account_id" in sig.parameters or len(sig.parameters) >= 2:
+                res = await asyncio.to_thread(cmd_fn, action, aid)
+            else:
+                res = await asyncio.to_thread(cmd_fn, action)
             return web.json_response({"result": res})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
@@ -484,11 +720,12 @@ async def run_web_server(
             return web.Response(text="Админка отключена: задайте ADMIN_PASSWORD (>= 12 символов).", status=503)
         if not _authed(req):
             raise web.HTTPSeeOther("/login")
-        md = await asyncio.to_thread(report_fn)
+        aid = _req_account(req)
+        md = await asyncio.to_thread(_call_with_account, report_fn, aid)
         body = (
             "<!doctype html><html lang='ru'><meta charset='utf-8'><title>Crypto Bot Report</title>"
-            "<body style='font-family:system-ui;max-width:960px;margin:24px auto;background:#111;color:#eee;padding:16px'>"
-            "<p><a href='/' style='color:#6cf'>&larr; Назад к панели</a></p>"
+            "<body style='font-family:system-ui;max-width:1020px;margin:24px auto;background:#111;color:#eee;padding:16px'>"
+            f"<p><a href='/?account={html.escape(aid)}' style='color:#6cf'>&larr; Назад к панели</a></p>"
             f"<pre style='white-space:pre-wrap'>{html.escape(md)}</pre></body></html>"
         )
         return web.Response(text=body, content_type="text/html")
@@ -498,7 +735,7 @@ async def run_web_server(
             return web.Response(text="Админка отключена: задайте ADMIN_PASSWORD (>= 12 символов).", status=503)
         if not _authed(req):
             raise web.HTTPSeeOther("/login")
-        st = status_fn()
+        st = _call_with_account(status_fn, _req_account(req))
         warn = ""
         if not render:
             warn += '<div class="w">Локальный режим: авторизация отключена (сервис слушает только 127.0.0.1).</div>'
@@ -524,6 +761,7 @@ async def run_web_server(
     app.router.add_get("/status", handle_status)
     app.router.add_post("/api/cmd", handle_cmd)
     app.router.add_post("/api/features", handle_features)
+    app.router.add_post("/api/weights", handle_weights)
     app.router.add_get("/api/agent/report", handle_agent_report)
     app.router.add_get("/api/agent/report.md", handle_agent_report)
     app.router.add_get("/report", handle_report)

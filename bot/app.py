@@ -1,4 +1,4 @@
-"""Запуск бота: S3-восстановление, веб-панель ($PORT + /health), автовыбор биржи, движок, heartbeat, бэкапы."""
+"""Запуск бота: S3-восстановление, веб-панель ($PORT + /health), автовыбор биржи, мульти-счётный движок, heartbeat, бэкапы."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import __version__
+from .accounts import DEFAULT_ACCOUNT_ID
 from .config import Settings
 from .db import Database
 from .engine import TradingEngine
@@ -19,7 +20,7 @@ from .exchange.hub import ExchangeHub, NoExchangeAvailable, autoselect, probe_su
 from .logging_setup import setup_logging
 from .market.feeds import PriceStream
 from .monitoring import heartbeat_loop
-from .report import build_report
+from .report import build_accounts_leaderboard, build_report
 from .storage_s3 import S3SyncManager, is_render, s3_backup_loop
 from .supervisor import Supervisor
 from .web import run_web_server
@@ -73,13 +74,39 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
     state_holder: dict = {"engine": None, "hub": None, "phase": "selecting_exchange"}
     sup = Supervisor(stop)
 
-    def payload() -> dict:
+    def _live_leaderboard(eng: Optional[TradingEngine]) -> list[dict]:
+        if eng is None:
+            return build_accounts_leaderboard(db, cfg)
+        live_eq = {aid: a.equity(eng.prices) for aid, a in eng.accounts.items()}
+        live_open = {aid: len(a.pf.positions) for aid, a in eng.accounts.items()}
+        lb = build_accounts_leaderboard(db, cfg, live_equities=live_eq, live_open_counts=live_open)
+        for row in lb:
+            a = eng.accounts.get(row["id"])
+            if a is not None:
+                row["enabled"] = a.enabled
+                row["weight_mode"] = a.weight_mode
+                row["features"] = a.features_state()
+                row["weights"] = dict(a.pf.allocations)
+        return lb
+
+    def payload(account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
         eng: Optional[TradingEngine] = state_holder["engine"]
         hub: Optional[ExchangeHub] = state_holder["hub"]
+        aid = (account_id or DEFAULT_ACCOUNT_ID).strip() or DEFAULT_ACCOUNT_ID
         if eng is None:
             return {
                 "version": __version__,
                 "phase": state_holder["phase"],
+                "account_id": DEFAULT_ACCOUNT_ID,
+                "active_account": {
+                    "id": DEFAULT_ACCOUNT_ID,
+                    "name": "Основной — все модули + MetaSelector",
+                    "description": "",
+                    "enabled": True,
+                    "weight_mode": "meta",
+                    "fixed_weights": {},
+                },
+                "accounts": _live_leaderboard(None),
                 "initial_capital": cfg.capital.initial_usdt,
                 "equity": cfg.capital.initial_usdt,
                 "regime": "",
@@ -95,10 +122,13 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
                 },
                 "s3": s3_sync.status(),
             }
-        eq = eng.equity()
+        if aid not in eng.accounts:
+            aid = DEFAULT_ACCOUNT_ID
+        acct = eng.accounts[aid]
+        eq = acct.equity(eng.prices)
         now = time.time()
         open_pos = []
-        for p in eng.pf.positions.values():
+        for p in acct.pf.positions.values():
             mk = eng.prices.get(p.exec_symbol, eng.prices.get(p.symbol, p.entry_px))
             open_pos.append({
                 "symbol": p.symbol,
@@ -112,43 +142,69 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
                 "upnl": round(p.unrealized(mk), 2),
                 "entry_ts": p.entry_ts,
             })
-        strat_pnl = eng.pf.strategy_pnl(eng.prices)
+        strat_pnl = acct.pf.strategy_pnl(eng.prices)
         strategies_view = [
-            {"id": s.id, "weight": eng.pf.weight(s.id), "pnl": strat_pnl.get(s.id, 0.0)}
+            {
+                "id": s.id,
+                "weight": acct.pf.weight(s.id),
+                "fixed_weight": acct.fixed_weights.get(s.id, 0.0),
+                "pnl": strat_pnl.get(s.id, 0.0),
+            }
             for s in eng.strategies
         ]
         recent_trades = db.query(
             "SELECT exit_ts, symbol, side, strategy_id, entry_px, exit_px, pnl, fees, exit_reason "
-            "FROM bets WHERE status='closed' ORDER BY exit_ts DESC LIMIT 20"
+            "FROM bets WHERE status='closed' AND account_id=? ORDER BY exit_ts DESC LIMIT 20",
+            (aid,),
         )
         recent_rej = [
             {"ts": r["ts"], "symbol": r["symbol"], "side": r["side"], "strategy_id": r["strategy_id"],
              "reasons": ", ".join(json.loads(r["reasons_json"] or "[]"))}
-            for r in db.query("SELECT ts, symbol, side, strategy_id, reasons_json FROM rejected_signals ORDER BY ts DESC LIMIT 15")
+            for r in db.query(
+                "SELECT ts, symbol, side, strategy_id, reasons_json FROM rejected_signals WHERE account_id=? ORDER BY ts DESC LIMIT 15",
+                (aid,),
+            )
         ]
         recent_ev = [
             {"ts": e["ts"], "kind": e["kind"], "detail": (e["detail_json"] or "")[:160]}
-            for e in db.query("SELECT ts, kind, detail_json FROM risk_events ORDER BY ts DESC LIMIT 15")
+            for e in db.query(
+                "SELECT ts, kind, detail_json FROM risk_events WHERE account_id=? ORDER BY ts DESC LIMIT 15",
+                (aid,),
+            )
         ]
         agg = db.one(
             "SELECT COALESCE(SUM(pnl), 0) AS net_pnl, COALESCE(SUM(fees), 0) AS fees, "
-            "COALESCE(SUM(funding), 0) AS funding, COUNT(*) AS n FROM bets WHERE status='closed'"
+            "COALESCE(SUM(funding), 0) AS funding, COUNT(*) AS n FROM bets WHERE status='closed' AND account_id=?",
+            (aid,),
         ) or {"net_pnl": 0.0, "fees": 0.0, "funding": 0.0, "n": 0}
         realized_pnl = float(agg["net_pnl"] or 0.0)
-        fees_total = float(agg["fees"] or 0.0) + sum(p.fees_paid for p in eng.pf.positions.values())
-        funding_total = float(agg["funding"] or 0.0) + sum(p.funding_paid for p in eng.pf.positions.values())
+        fees_total = float(agg["fees"] or 0.0) + sum(p.fees_paid for p in acct.pf.positions.values())
+        funding_total = float(agg["funding"] or 0.0) + sum(p.funding_paid for p in acct.pf.positions.values())
         gross_pnl = realized_pnl + float(agg["fees"] or 0.0) + float(agg["funding"] or 0.0)
+        acct_stats = dict(acct.stats)
+        acct_stats["cycles"] = eng.stats["cycles"]
+        acct_stats["errors"] = eng.stats["errors"]
         return {
             "version": __version__,
             "phase": "running",
-            "initial_capital": eng.pf.initial_capital,
+            "account_id": aid,
+            "active_account": {
+                "id": acct.id,
+                "name": acct.name,
+                "description": acct.description,
+                "enabled": acct.enabled,
+                "weight_mode": acct.weight_mode,
+                "fixed_weights": dict(acct.fixed_weights),
+            },
+            "accounts": _live_leaderboard(eng),
+            "initial_capital": acct.pf.initial_capital,
             "equity": round(eq, 2),
             "realized_pnl": round(realized_pnl, 2),
             "gross_pnl_before_fees": round(gross_pnl, 2),
             "fees_total": round(fees_total, 2),
             "funding_total": round(funding_total, 2),
             "n_trades": int(agg["n"] or 0),
-            "drawdown_pct": round(eng.pf.drawdown(eq) * 100.0, 2),
+            "drawdown_pct": round(acct.pf.drawdown(eq) * 100.0, 2),
             "positions": len(open_pos),
             "open_positions": open_pos,
             "strategies": strategies_view,
@@ -157,15 +213,18 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             "recent_events": recent_ev,
             "exchange": hub.exchange_id if hub else "",
             "regime": eng._last_regime,
-            "features": eng.features_state(),
-            "ml": eng.meta_labeler.status(),
-            "vol_targeting": {"btc_annual_vol": eng._btc_annual_vol, "vol_scalar": eng._btc_vol_scalar_val},
-            "halted": eng.pf.halted,
-            "halt_reason": eng.pf.halt_reason,
-            "paused": eng.pf.paused_until > now,
-            "stats": eng.stats,
+            "features": acct.features_state(),
+            "ml": acct.meta_labeler.status(),
+            "vol_targeting": {
+                "btc_annual_vol": eng._btc_annual_vol,
+                "vol_scalar": eng._btc_vol_scalar_val if acct.feature_enabled("vol_targeting") else 1.0,
+            },
+            "halted": acct.pf.halted,
+            "halt_reason": acct.pf.halt_reason,
+            "paused": acct.pf.paused_until > now,
+            "stats": acct_stats,
             "ai": {
-                "enabled": bool(eng.llm),
+                "enabled": bool(eng.llm) and acct.feature_enabled("ai_review"),
                 "last_provider": eng.llm.last_provider if eng.llm else "",
                 "last_model": eng.llm.last_model if eng.llm else "",
                 "llm_ok": eng.llm.llm_ok_count if eng.llm else 0,
@@ -176,23 +235,29 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             "last_cycle_ts": eng.last_cycle_ts,
         }
 
-    def render_report() -> str:
-        res = build_report(db, cfg)
+    def render_report(account_id: str = DEFAULT_ACCOUNT_ID) -> str:
+        res = build_report(db, cfg, account_id=account_id)
         return Path(res["paths"]["md"]).read_text(encoding="utf-8")
 
-    def build_agent_report() -> dict:
-        st = payload()
-        rep = build_report(db, cfg)
+    def build_agent_report(account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
+        aid = (account_id or DEFAULT_ACCOUNT_ID).strip() or DEFAULT_ACCOUNT_ID
+        st = payload(aid)
+        aid = st.get("account_id", DEFAULT_ACCOUNT_ID)
+        rep = build_report(db, cfg, account_id=aid)
         md_text = Path(rep["paths"]["md"]).read_text(encoding="utf-8")
         eng: Optional[TradingEngine] = state_holder["engine"]
         trades_50 = db.query(
             "SELECT exit_ts, symbol, instrument, side, strategy_id, ai_assisted, regime, entry_px, exit_px, pnl, pnl_pct, fees, funding, mae_pct, mfe_pct, exit_reason "
-            "FROM bets WHERE status='closed' ORDER BY exit_ts DESC LIMIT 50"
+            "FROM bets WHERE status='closed' AND account_id=? ORDER BY exit_ts DESC LIMIT 50",
+            (aid,),
         )
+        leaderboard = _live_leaderboard(eng)
         return {
             "version": __version__,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "account_id": aid,
             "status": st,
+            "leaderboard": leaderboard,
             "report": {
                 "verdict_category": rep["verdict_category"],
                 "verdict": rep["verdict"],
@@ -205,7 +270,7 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             "report_markdown": md_text,
         }
 
-    def handle_feature(name: str, enabled: bool) -> dict:
+    def handle_feature(name: str, enabled: bool, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
         eng: Optional[TradingEngine] = state_holder["engine"]
         if eng is None:
             valid = cfg.features.toggle_dict()
@@ -215,37 +280,56 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             state = cfg.features.toggle_dict()
             db.set_meta("features_json", json.dumps(state, ensure_ascii=False))
             return state
-        return eng.set_feature(name, enabled)
+        return eng.set_feature(name, enabled, account_id=account_id)
 
-    def handle_cmd(action: str) -> str:
+    def handle_weights(account_id: str, weight_mode: str, weights: Optional[dict] = None) -> dict:
+        eng: Optional[TradingEngine] = state_holder["engine"]
+        if eng is None:
+            raise ValueError("движок ещё запускается")
+        return eng.set_account_weights(account_id, weight_mode, weights)
+
+    def handle_cmd(action: str, account_id: str = DEFAULT_ACCOUNT_ID, extra: Optional[dict] = None) -> str:
         eng: Optional[TradingEngine] = state_holder["engine"]
         if action == "backup":
             ok = s3_sync.backup_now(db, force=True)
             return "бэкап выполнен" if ok else "S3 отключён или ошибка бэкапа"
         if eng is None:
             return "движок ещё запускается"
+        acct = eng.get_account(account_id)
         if action == "pause":
-            eng.pf.paused_until = time.time() + 365 * 86400
-            eng.pf.pause_reason = "ручная пауза через веб-панель"
-            eng.pf.save()
-            return "поставлен на паузу"
+            acct.pf.paused_until = time.time() + 365 * 86400
+            acct.pf.pause_reason = "ручная пауза через веб-панель"
+            acct.pf.save()
+            return f"счёт {acct.id} поставлен на паузу"
         if action == "resume":
-            eng.pf.paused_until = 0.0
-            eng.pf.pause_reason = ""
-            eng.pf.save()
-            return "работа продолжена"
+            acct.pf.paused_until = 0.0
+            acct.pf.pause_reason = ""
+            acct.pf.save()
+            return f"счёт {acct.id}: работа продолжена"
         if action == "reset_halt":
-            eng.risk.reset_halt(eng.prices)
-            eng.pf.save()
-            return "риск-стоп и пауза сброшены"
+            acct.risk.reset_halt(eng.prices)
+            acct.pf.save()
+            return f"счёт {acct.id}: риск-стоп и пауза сброшены"
+        if action == "toggle_account":
+            enabled = bool((extra or {}).get("enabled", not acct.enabled))
+            eng.set_account_enabled(acct.id, enabled)
+            return f"счёт {acct.id}: {'включён' if enabled else 'выключен'}"
         raise ValueError(f"неизвестная команда: {action}")
 
     web_enabled = is_render() or os.getenv("WEB_ENABLED", "true").lower() in ("1", "true", "yes")
     tasks: list[asyncio.Task] = []
     if web_enabled:
         tasks.append(asyncio.create_task(sup.supervise(
-            "web", lambda: run_web_server(stop, payload, render_report, handle_cmd,
-                                          feature_fn=handle_feature, agent_report_fn=build_agent_report)
+            "web",
+            lambda: run_web_server(
+                stop,
+                payload,
+                render_report,
+                handle_cmd,
+                feature_fn=handle_feature,
+                agent_report_fn=build_agent_report,
+                weights_fn=handle_weights,
+            ),
         )))
 
     hub = await build_hub(cfg, db, stop, hub_factory)
@@ -284,7 +368,7 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     engine.snapshot(force=True)
-    engine.pf.save()
+    engine.save_all()
     s3_sync.backup_now(db)
     await hub.close()
     db.close()
