@@ -43,6 +43,27 @@ class RiskEngine:
         if week_loss >= r.weekly_loss_limit_pct and pf.paused_until < pf.week_start_ts + WEEK:
             pf.paused_until, pf.pause_reason = pf.week_start_ts + WEEK, f"недельный лимит убытка {week_loss:.1f}%"
             pf.db.log_risk_event("weekly_loss_pause", info, now, account_id=pf.account_id)
+
+        # v3.0 Портфельный стоп-кран (Circuit Breaker): падение >= 2.5% за 24ч ИЛИ >= 4 стоп-лоссов за 24ч -> пауза 12ч
+        if r.cb_pause_hours > 0 and now >= pf.paused_until:
+            cutoff_24h = now - DAY
+            peak_row = pf.db.one(
+                "SELECT MAX(equity) AS peak FROM snapshots WHERE account_id=? AND ts >= ?",
+                (pf.account_id, cutoff_24h),
+            )
+            eq_24h_peak = max(eq, float(peak_row["peak"])) if (peak_row and peak_row["peak"] is not None) else max(eq, pf.day_start_equity)
+            dd_24h = (eq_24h_peak - eq) / eq_24h_peak * 100.0 if eq_24h_peak > 0 else 0.0
+            stops_row = pf.db.one(
+                "SELECT COUNT(*) AS n FROM bets WHERE account_id=? AND status='closed' AND exit_reason='stop' AND pnl < 0 AND exit_ts >= ?",
+                (pf.account_id, cutoff_24h),
+            )
+            stops_24h = int(stops_row["n"]) if stops_row else 0
+            info["dd_24h_pct"] = round(dd_24h, 2)
+            info["stops_24h"] = stops_24h
+            if dd_24h >= r.cb_dd_24h_pct or stops_24h >= r.cb_stops_24h:
+                pf.paused_until = now + r.cb_pause_hours * 3600.0
+                pf.pause_reason = f"стоп-кран 24ч (dd={dd_24h:.1f}%, стопов={stops_24h})"
+                pf.db.log_risk_event("portfolio_circuit_breaker", info, now, account_id=pf.account_id)
         return info
 
     def reset_halt(self, prices: dict | None = None) -> None:
@@ -60,7 +81,12 @@ class RiskEngine:
         dec.checks = {
             "equity": round(eq, 2),
             "obi": round(ctx.obi, 3),
+            "basis_bps": round(ctx.basis_bps, 2),
             "vol_scalar": round(ctx.vol_scalar, 3),
+            "regime_risk_mult": round(ctx.regime_risk_mult, 3),
+            "meso_risk_mult": round(ctx.meso_risk_mult, 3),
+            "v2_regime": ctx.v2_regime,
+            "macro_1d": ctx.macro_1d,
             "mtf_trend": ctx.mtf_trend,
             "ml_prob": ctx.ml_prob,
             "ml_scale": round(ctx.ml_scale, 3),
@@ -85,8 +111,8 @@ class RiskEngine:
         if ctx.instrument == "perp" and not self.cfg.instruments.perp:
             why.append("perp_disabled")
         if ctx.instrument == "perp":
-            # При включённой funding_alpha блокируем только НЕБЛАГОПРИЯТНЫЙ высокий фандинг (который платим мы)
-            if feat.funding_alpha:
+            # При funding_alpha или indirect_filters блокируем невыгодный высокий фандинг (который платим мы)
+            if feat.funding_alpha or feat.indirect_filters:
                 if side * ctx.funding_rate > r.max_funding_rate_abs:
                     why.append(f"adverse_funding: {ctx.funding_rate:+.4%}")
             elif abs(ctx.funding_rate) > r.max_funding_rate_abs:
@@ -108,6 +134,10 @@ class RiskEngine:
             why.append("position_already_open")
         if len(pf.positions) >= r.max_positions:
             why.append("max_positions")
+        if r.max_same_dir_positions > 0 and side != 0:
+            same_dir = sum(1 for p in pf.positions.values() if p.side == side)
+            if same_dir >= r.max_same_dir_positions:
+                why.append(f"max_same_dir: {same_dir}/{r.max_same_dir_positions}")
 
         # Этап A: фильтр «потенциал тейка vs комиссия + спред» (не применяется к бенчмарку и funding_carry)
         if feat.fee_edge_filter and not sig.benchmark and sig.strategy_id != "funding_carry" and ctx.atr > 0 and ctx.price > 0 and sig.take_atr_mult:
@@ -121,6 +151,13 @@ class RiskEngine:
         # Этап A: микроструктура стакана (OBI) — не входить прямо в сильную стену против направления
         if feat.obi_filter and not sig.benchmark and side * ctx.obi < -feat.obi_veto_threshold:
             why.append(f"adverse_obi: {ctx.obi:+.2f}")
+
+        # v3.0 Косвенные фильтры (подтверждённые на 7-летнем бэктесте Train+OOS): поток и перегретый базис
+        if feat.indirect_filters and not sig.benchmark and sig.strategy_id != "copy_hyperliquid":
+            if side * ctx.obi < -feat.indirect_obi_veto:
+                why.append(f"indirect_adverse_flow: obi={ctx.obi:+.2f}")
+            if ctx.instrument == "perp" and side * ctx.basis_bps > feat.indirect_basis_max_bps:
+                why.append(f"indirect_overheated_basis: {ctx.basis_bps:+.1f}bps")
 
         # Этап C: Meta-Labeling ML-фильтр (блокирует вход при низкой вероятности успеха)
         if feat.meta_labeling and not sig.benchmark and ctx.ml_scale <= 0.0:
@@ -136,9 +173,12 @@ class RiskEngine:
             why.append("stop_below_zero")
             return dec
         qty = eq * r.risk_per_trade_pct / 100 / stop_dist
-        # Этап B (Portfolio Volatility Targeting) + Этап C (Meta-Labeling sizing)
+        # Этап B (Volatility Targeting) + v3.0 (матрица режимов + мезо-циклы) + Этап C (Meta-Labeling sizing)
         if feat.vol_targeting and not sig.benchmark:
             qty *= max(0.35, min(1.25, ctx.vol_scalar))
+        if not sig.benchmark:
+            cycle_mult = max(0.25, min(1.35, float(ctx.regime_risk_mult) * float(ctx.meso_risk_mult)))
+            qty *= cycle_mult
         if feat.meta_labeling and not sig.benchmark:
             qty *= max(0.0, min(1.0, ctx.ml_scale))
         notional = qty * ctx.price

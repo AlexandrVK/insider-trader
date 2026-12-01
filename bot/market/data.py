@@ -38,7 +38,7 @@ class MarketData:
                 "INSERT OR REPLACE INTO candles (exchange, symbol, timeframe, ts, o, h, l, c, v) VALUES (?,?,?,?,?,?,?,?,?)",
                 [(ex, symbol, tf, c.ts, c.o, c.h, c.l, c.c, c.v) for c in candles])
             cutoff = self.db.one(
-                "SELECT ts FROM candles WHERE exchange=? AND symbol=? AND timeframe=? ORDER BY ts DESC LIMIT 1 OFFSET 600",
+                "SELECT ts FROM candles WHERE exchange=? AND symbol=? AND timeframe=? ORDER BY ts DESC LIMIT 1 OFFSET 800",
                 (ex, symbol, tf),
             )
             if cutoff is not None:

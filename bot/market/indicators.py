@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from typing import Literal, Sequence
+import math
 
 import numpy as np
 
 from ..models import Candle
 
 Regime = Literal["trend", "flat", "high_vol", "panic"]
+V2Regime = Literal["LOW_VOL_RANGE", "TRENDING", "HIGH_VOL_SPIKE", "TRANSITIONAL"]
+MacroPhase = Literal["bull_trend", "bear_trend", "sideways", "macro_stress"]
 
 
 def closes(candles: Sequence[Candle]) -> np.ndarray:
@@ -128,6 +131,140 @@ def detect_regime(candles: Sequence[Candle]) -> Regime:
     if adx(candles, 14) >= 22.0:
         return "trend"
     return "flat"
+
+
+def atr_series(candles: Sequence[Candle], n: int = 14) -> np.ndarray:
+    """Ряд Wilder ATR (строго каузальный) на всех свечах."""
+    m = len(candles)
+    out = np.zeros(m, dtype=float)
+    if m < n + 1:
+        return out
+    tr = true_range(candles)
+    a = float(tr[1:n + 1].mean())
+    out[n] = a
+    for i in range(n + 1, m):
+        a = (a * (n - 1) + tr[i]) / n
+        out[i] = a
+    return out
+
+
+def bb_width_series(values: Sequence[float], n: int = 20, k: float = 2.0) -> np.ndarray:
+    """Нормализованная ширина полос Боллинджера: (upper - lower) / mid."""
+    lo, mid, hi = bollinger(values, n, k)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = np.where((mid > 0) & np.isfinite(lo) & np.isfinite(hi), (hi - lo) / mid, 0.0)
+    return np.nan_to_num(w, nan=0.0)
+
+
+def percentile_rank_last(values: np.ndarray, window: int = 720) -> float:
+    """Строго каузальный перцентиль (0..100) последнего элемента относительно скользящего окна."""
+    if len(values) < 20:
+        return 50.0
+    seg = values[-min(len(values), window):]
+    valid = seg[np.isfinite(seg) & (seg > 0)]
+    if len(valid) < 10:
+        return 50.0
+    cur = float(values[-1])
+    return float(np.mean(valid <= cur) * 100.0)
+
+
+def candle_flow_imbalance(c: Candle) -> float:
+    """Оценка внутрисвечного перекоса покупателей/продавцов в [-1, +1] по положению закрытия."""
+    rng = c.h - c.l
+    if rng <= 1e-12:
+        return 0.0
+    return float(max(-1.0, min(1.0, 2.0 * ((c.c - c.l) / rng) - 1.0)))
+
+
+def detect_v2_regime(candles: Sequence[Candle], window: int = 720) -> V2Regime:
+    """Улучшенный 4-режимный детектор (v3.0, строго без lookahead):
+      - HIGH_VOL_SPIKE: NATR (ATR/Close) >= 80-го перцентиля за скользящее окно (до 30д)
+      - TRENDING:       ADX(14) >= 25 и не шторм
+      - LOW_VOL_RANGE:  ADX(14) < 20, NATR <= 50-го и BB Width <= 55-го перцентиля
+      - TRANSITIONAL:   переходная фаза
+    """
+    if len(candles) < 60:
+        return "TRANSITIONAL"
+    c = closes(candles)
+    a_ser = atr_series(candles, 14)
+    natr = np.where(c > 0, a_ser / np.maximum(c, 1e-12), 0.0)
+    natr_rank = percentile_rank_last(natr[15:], window)
+    if natr_rank >= 80.0:
+        return "HIGH_VOL_SPIKE"
+    adx_val = adx(candles, 14)
+    if adx_val >= 25.0:
+        return "TRENDING"
+    bbw = bb_width_series(c, 20, 2.0)
+    bbw_rank = percentile_rank_last(bbw[20:], window)
+    if adx_val < 20.0 and natr_rank <= 50.0 and bbw_rank <= 55.0:
+        return "LOW_VOL_RANGE"
+    return "TRANSITIONAL"
+
+
+def detect_macro_1d(daily_candles: Sequence[Candle]) -> MacroPhase:
+    """Строго каузальная макрофаза по дневным свечам BTC (`1d`):
+      - macro_stress: 30d волатильность >= 85-го перцентиля за год ИЛИ 7d падение <= -15%
+      - bull_trend:   EMA50 > EMA200 (+1%) и Close > EMA50
+      - bear_trend:   EMA50 < EMA200 (-1%) и Close < EMA50
+      - sideways:     переходная / боковик
+    """
+    nd = len(daily_candles)
+    if nd < 55:
+        return "sideways"
+    c = closes(daily_candles)
+    ret7 = (c[-1] / max(c[-8], 1e-12) - 1.0) if nd >= 8 else 0.0
+    if ret7 <= -0.15:
+        return "macro_stress"
+    lret = log_returns(c)
+    if len(lret) >= 60:
+        vols = []
+        for idx in range(30, len(lret) + 1):
+            vols.append(float(np.std(lret[idx - 30:idx], ddof=1)) * math.sqrt(365.0))
+        vol_rank = percentile_rank_last(np.asarray(vols, dtype=float), min(365, len(vols)))
+        if vol_rank >= 85.0:
+            return "macro_stress"
+    e50 = ema(c, 50)
+    if nd >= 200:
+        e200 = ema(c, 200)
+        if e50[-1] > e200[-1] * 1.01 and c[-1] > e50[-1]:
+            return "bull_trend"
+        if e50[-1] < e200[-1] * 0.99 and c[-1] < e50[-1]:
+            return "bear_trend"
+    else:
+        e20 = ema(c, 20)
+        if e20[-1] > e50[-1] * 1.015 and c[-1] > e50[-1]:
+            return "bull_trend"
+        if e20[-1] < e50[-1] * 0.985 and c[-1] < e50[-1]:
+            return "bear_trend"
+    return "sideways"
+
+
+def detect_vol_compression_cycle(btc_1h: Sequence[Candle], btc_1d: Sequence[Candle] | None = None) -> tuple[bool, float, float]:
+    """Доказанный мезо-цикл многомасштабного сжатия волатильности (7d/30d < 0.85 и 30d/90d < 0.90).
+
+    Для расчёта 90-дневной волатильности использует дневные свечи BTC (экономия RAM), а 7d/30d — по 1h свечам.
+    """
+    if len(btc_1h) < 360:
+        return False, 1.0, 1.0
+    lret_1h = log_returns(closes(btc_1h))
+    if len(lret_1h) < 350:
+        return False, 1.0, 1.0
+    v7 = float(np.std(lret_1h[-168:], ddof=1)) * math.sqrt(365.0 * 24.0)
+    w30 = min(720, len(lret_1h))
+    v30 = float(np.std(lret_1h[-w30:], ddof=1)) * math.sqrt(365.0 * 24.0)
+    vr_7_30 = v7 / v30 if v30 > 1e-9 else 1.0
+
+    vr_30_90 = 1.0
+    if btc_1d and len(btc_1d) >= 92:
+        lret_d = log_returns(closes(btc_1d))
+        vd30 = float(np.std(lret_d[-30:], ddof=1))
+        vd90 = float(np.std(lret_d[-90:], ddof=1))
+        vr_30_90 = vd30 / vd90 if vd90 > 1e-9 else 1.0
+    else:
+        vr_30_90 = 0.85 if vr_7_30 < 0.85 else 1.0
+
+    compressed = (vr_7_30 < 0.85) and (vr_30_90 < 0.90)
+    return compressed, round(vr_7_30, 3), round(vr_30_90, 3)
 
 
 def correlation_clusters(series: dict[str, Sequence[float]], threshold: float = 0.8, min_len: int = 30) -> dict[str, str]:

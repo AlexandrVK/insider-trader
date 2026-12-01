@@ -52,9 +52,10 @@ class ExecutionCfg(BaseModel):
 
 
 class RiskCfg(BaseModel):
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: float = 0.75
     max_position_pct: float = 20.0
-    max_positions: int = 5
+    max_positions: int = 4
+    max_same_dir_positions: int = 2
     max_gross_exposure_pct: float = 100.0
     max_cluster_positions: int = 2
     max_cluster_exposure_pct: float = 35.0
@@ -62,13 +63,16 @@ class RiskCfg(BaseModel):
     daily_loss_limit_pct: float = 3.0
     weekly_loss_limit_pct: float = 7.0
     max_drawdown_pct: float = 15.0
+    cb_dd_24h_pct: float = 2.5
+    cb_stops_24h: int = 4
+    cb_pause_hours: float = 12.0
     cooldown_losses: int = 3
     cooldown_minutes: int = 240
     max_data_age_sec: float = 180.0
     max_spread_bps: float = 15.0
     max_gap_pct: float = 8.0
     max_divergence_bps: float = 80.0
-    max_funding_rate_abs: float = 0.001
+    max_funding_rate_abs: float = 0.0005
     default_stop_atr_mult: float = 2.0
     blackout_minutes: int = 30
     blackout_windows: list[list[float]] = []
@@ -76,10 +80,10 @@ class RiskCfg(BaseModel):
 
 class StrategiesCfg(BaseModel):
     enabled: list[str] = [
-        "ema_trend", "macd_trend", "donchian_breakout",
-        "rsi_mean_rev", "bb_mean_rev", "momentum",
-        "cross_sectional_momentum", "funding_carry",
-        "flat", "random_benchmark",
+        "vol_squeeze_breakout",
+        "cross_sectional_momentum",
+        "flat",
+        "random_benchmark",
     ]
     allocations: dict[str, float] = {}
     ema_fast: int = 20
@@ -95,24 +99,29 @@ class FeaturesCfg(BaseModel):
     """Переключатели всех торговых и аналитических технологий (управляются также из веб-панели)."""
     # Этап A — качество сигналов, сопровождение и исполнение
     regime_gating: bool = True
+    v2_regime_matrix: bool = True
     mtf_filter: bool = True
     trailing_stop: bool = True
     fee_edge_filter: bool = True
     obi_filter: bool = True
+    indirect_filters: bool = True
     maker_first: bool = True
     closed_loop_learning: bool = True
-    # Этап B — некоррелированные крипто-факторы и портфельный риск
-    funding_alpha: bool = True
+    # Этап B — некоррелированные крипто-факторы, циклы и портфельный риск
+    funding_alpha: bool = False
     cross_sectional_momentum: bool = True
     vol_targeting: bool = True
+    meso_cycles: bool = True
     # Этап C — лёгкий ML (Meta-Labeling)
     meta_labeling: bool = True
     # Внешние контуры
-    ai_review: bool = True
+    ai_review: bool = False
     copytrading: bool = True
     # Пороговые параметры технологий
     min_edge_to_cost: float = 3.0
     obi_veto_threshold: float = 0.65
+    indirect_obi_veto: float = 0.15
+    indirect_basis_max_bps: float = 25.0
     target_annual_vol: float = 0.20
     meta_label_min_trades: int = 40
 
@@ -120,10 +129,10 @@ class FeaturesCfg(BaseModel):
         return {
             k: bool(getattr(self, k))
             for k in (
-                "regime_gating", "mtf_filter", "trailing_stop", "fee_edge_filter",
-                "obi_filter", "maker_first", "closed_loop_learning",
-                "funding_alpha", "cross_sectional_momentum", "vol_targeting",
-                "meta_labeling", "ai_review", "copytrading",
+                "regime_gating", "v2_regime_matrix", "mtf_filter", "trailing_stop",
+                "fee_edge_filter", "obi_filter", "indirect_filters", "maker_first",
+                "closed_loop_learning", "funding_alpha", "cross_sectional_momentum",
+                "vol_targeting", "meso_cycles", "meta_labeling", "ai_review", "copytrading",
             )
         }
 

@@ -10,18 +10,20 @@ from .config import FeaturesCfg, Settings
 from .db import Database
 
 DEFAULT_ACCOUNT_ID = "main"
+ARENA_GENERATION = "v3_alpha_clean"
 
-EQUAL_ACTIVE_WEIGHTS: dict[str, float] = {
-    "ema_trend": 0.12,
-    "macd_trend": 0.12,
-    "donchian_breakout": 0.12,
-    "rsi_mean_rev": 0.12,
-    "bb_mean_rev": 0.12,
-    "momentum": 0.12,
-    "cross_sectional_momentum": 0.12,
-    "funding_carry": 0.12,
+ALPHA_CORE_WEIGHTS: dict[str, float] = {
+    "vol_squeeze_breakout": 0.60,
+    "cross_sectional_momentum": 0.40,
     "flat": 0.0,
-    "random_benchmark": 0.04,
+    "random_benchmark": 0.0,
+}
+
+COPY_ONLY_WEIGHTS: dict[str, float] = {
+    "vol_squeeze_breakout": 0.0,
+    "cross_sectional_momentum": 0.0,
+    "flat": 1.0,
+    "random_benchmark": 0.0,
 }
 
 
@@ -38,187 +40,78 @@ class AccountSpec:
 
 
 def default_account_specs() -> list[AccountSpec]:
-    """8 осмысленных виртуальных счетов, каждый проверяет отдельную торговую гипотезу."""
+    """5 сфокусированных счетов Арены v3.0 (только доказанные стратегии + чистый forward-тест Copytrading и LLM)."""
+    alpha_base_feats = {
+        "regime_gating": True,
+        "v2_regime_matrix": True,
+        "mtf_filter": True,
+        "trailing_stop": True,
+        "fee_edge_filter": True,
+        "obi_filter": True,
+        "indirect_filters": True,
+        "maker_first": True,
+        "closed_loop_learning": True,
+        "funding_alpha": False,
+        "cross_sectional_momentum": True,
+        "vol_targeting": True,
+        "meso_cycles": True,
+        "meta_labeling": True,
+        "ai_review": False,
+        "copytrading": False,
+    }
     return [
         AccountSpec(
             id="main",
-            name="Основной — все модули + MetaSelector",
-            description="Текущий эталонный счёт с авто-ребалансом MetaSelector (сохраняет всю историю).",
-            weight_mode="meta",
-            weights={},
-            feature_overrides={},
+            name="Alpha Meso v3 — эталон (VolSqueeze 60% + XSec 40%)",
+            description="Победитель 7-летнего Walk-Forward + Holdout: VolSqueeze + Cross-Sectional, v2-режимы, Macro Stress, 2 мезо-цикла, косвенные фильтры, Maker-First (вход+TP), без ИИ-вето.",
+            weight_mode="fixed",
+            weights=dict(ALPHA_CORE_WEIGHTS),
+            feature_overrides=dict(alpha_base_feats),
             sort_order=0,
         ),
         AccountSpec(
-            id="raw_algo",
-            name="Чистый алгоритм — без фильтров и ИИ",
-            description="Прямая торговля базовыми стратегиями с равными весами без доп. фильтров, ИИ и карантина.",
+            id="alpha_core_base",
+            name="Alpha Core — чистый A/B без мезо-циклов",
+            description="Идентичен main (VolSqueeze 60% + XSec 40%, v2-режимы + косвенные фильтры), но без мезо-циклов — честное живое A/B-сравнение вклада мезо-циклов.",
             weight_mode="fixed",
-            weights=dict(EQUAL_ACTIVE_WEIGHTS),
-            feature_overrides={
-                "regime_gating": False,
-                "mtf_filter": False,
-                "trailing_stop": False,
-                "fee_edge_filter": False,
-                "obi_filter": False,
-                "maker_first": True,
-                "closed_loop_learning": False,
-                "funding_alpha": True,
-                "cross_sectional_momentum": True,
-                "vol_targeting": False,
-                "meta_labeling": False,
-                "ai_review": False,
-                "copytrading": False,
-            },
+            weights=dict(ALPHA_CORE_WEIGHTS),
+            feature_overrides={**alpha_base_feats, "meso_cycles": False},
             sort_order=1,
         ),
         AccountSpec(
-            id="quant_no_ai",
-            name="Квант без ИИ — фильтры A+B, равные веса",
-            description="Все технические фильтры этапов A+B+C включены, LLM-вето отключено, 100% капитала в работе.",
+            id="alpha_with_ai",
+            name="Alpha Meso + ИИ-аналитики (LLM A/B тест)",
+            description="Идентичен main, но с включённым каскадом 4 ИИ-аналитиков (Groq/AnyModel/OpenRouter) — живая проверка, добавляет ли LLM профит поверх чистой математики.",
             weight_mode="fixed",
-            weights=dict(EQUAL_ACTIVE_WEIGHTS),
-            feature_overrides={
-                "regime_gating": True,
-                "mtf_filter": True,
-                "trailing_stop": True,
-                "fee_edge_filter": True,
-                "obi_filter": True,
-                "maker_first": True,
-                "closed_loop_learning": True,
-                "funding_alpha": True,
-                "cross_sectional_momentum": True,
-                "vol_targeting": False,
-                "meta_labeling": True,
-                "ai_review": False,
-                "copytrading": True,
-            },
+            weights=dict(ALPHA_CORE_WEIGHTS),
+            feature_overrides={**alpha_base_feats, "ai_review": True},
             sort_order=2,
         ),
         AccountSpec(
-            id="active_full",
-            name="Активный — все модули + ИИ, без карантина 73%",
-            description="Полный стек модулей и ИИ-аналитиков, но равные веса стратегий вместо 73% кэша в flat.",
+            id="copytrading_live",
+            name="Hyperliquid Копитрейдинг (чистый forward-тест)",
+            description="Изолированный тест согласованных входов топ-трейдеров Hyperliquid (невозможно бэктестировать на истории) с жёстким RiskEngine, Maker-First и стоп-краном.",
             weight_mode="fixed",
-            weights=dict(EQUAL_ACTIVE_WEIGHTS),
+            weights=dict(COPY_ONLY_WEIGHTS),
             feature_overrides={
-                "regime_gating": True,
-                "mtf_filter": True,
-                "trailing_stop": True,
-                "fee_edge_filter": True,
-                "obi_filter": True,
-                "maker_first": True,
-                "closed_loop_learning": True,
-                "funding_alpha": True,
-                "cross_sectional_momentum": True,
-                "vol_targeting": False,
-                "meta_labeling": True,
-                "ai_review": True,
+                **alpha_base_feats,
+                "v2_regime_matrix": False,
+                "mtf_filter": False,
+                "indirect_filters": False,
+                "cross_sectional_momentum": False,
+                "meso_cycles": False,
                 "copytrading": True,
             },
             sort_order=3,
         ),
         AccountSpec(
-            id="trend_focus",
-            name="Тренд-фокус — MACD 40% / EMA 30% / Donchian 30%",
-            description="Концентрация на трендовых стратегиях с MTF 4h и трейлингом, без шумовых контртрендов.",
+            id="alpha_plus_copy",
+            name="Гибрид — Alpha Meso + Hyperliquid Копитрейдинг",
+            description="Объединение лучшего доказанного квант-ядра (VolSqueeze 60% + XSec 40% + мезо-циклы) с сигналами топ-трейдеров Hyperliquid в одном портфеле.",
             weight_mode="fixed",
-            weights={
-                "ema_trend": 0.30,
-                "macd_trend": 0.40,
-                "donchian_breakout": 0.30,
-                "rsi_mean_rev": 0.0,
-                "bb_mean_rev": 0.0,
-                "momentum": 0.0,
-                "cross_sectional_momentum": 0.0,
-                "funding_carry": 0.0,
-                "flat": 0.0,
-                "random_benchmark": 0.0,
-            },
-            feature_overrides={
-                "regime_gating": True,
-                "mtf_filter": True,
-                "trailing_stop": True,
-                "fee_edge_filter": True,
-                "obi_filter": True,
-                "maker_first": True,
-                "closed_loop_learning": True,
-                "funding_alpha": True,
-                "cross_sectional_momentum": False,
-                "vol_targeting": False,
-                "meta_labeling": True,
-                "ai_review": False,
-                "copytrading": False,
-            },
+            weights=dict(ALPHA_CORE_WEIGHTS),
+            feature_overrides={**alpha_base_feats, "copytrading": True},
             sort_order=4,
-        ),
-        AccountSpec(
-            id="meanrev_alpha",
-            name="Флэт и альфа — RSI / BB / Funding / XSec",
-            description="Контртренд (RSI+BB без жёсткого regime_gate) + кросс-моментум к BTC и сбор фандинга.",
-            weight_mode="fixed",
-            weights={
-                "ema_trend": 0.0,
-                "macd_trend": 0.0,
-                "donchian_breakout": 0.0,
-                "rsi_mean_rev": 0.25,
-                "bb_mean_rev": 0.25,
-                "momentum": 0.0,
-                "cross_sectional_momentum": 0.25,
-                "funding_carry": 0.25,
-                "flat": 0.0,
-                "random_benchmark": 0.0,
-            },
-            feature_overrides={
-                "regime_gating": False,
-                "mtf_filter": False,
-                "trailing_stop": False,
-                "fee_edge_filter": True,
-                "obi_filter": True,
-                "maker_first": True,
-                "closed_loop_learning": True,
-                "funding_alpha": True,
-                "cross_sectional_momentum": True,
-                "vol_targeting": False,
-                "meta_labeling": True,
-                "ai_review": False,
-                "copytrading": False,
-            },
-            sort_order=5,
-        ),
-        AccountSpec(
-            id="fixed_rr",
-            name="Жёсткий SL/TP — без трейлинга и безубытка",
-            description="Проверка гипотезы, что безубыток/трейлинг выбивает прибыльные сделки раньше тейка.",
-            weight_mode="fixed",
-            weights=dict(EQUAL_ACTIVE_WEIGHTS),
-            feature_overrides={
-                "regime_gating": True,
-                "mtf_filter": True,
-                "trailing_stop": False,
-                "fee_edge_filter": True,
-                "obi_filter": True,
-                "maker_first": True,
-                "closed_loop_learning": True,
-                "funding_alpha": True,
-                "cross_sectional_momentum": True,
-                "vol_targeting": False,
-                "meta_labeling": True,
-                "ai_review": True,
-                "copytrading": True,
-            },
-            sort_order=6,
-        ),
-        AccountSpec(
-            id="sandbox",
-            name="Ручной полигон — свободные настройки",
-            description="Свободный счёт для ручных экспериментов с галочками и весами стратегий.",
-            weight_mode="fixed",
-            weights=dict(EQUAL_ACTIVE_WEIGHTS),
-            feature_overrides={
-                "vol_targeting": False,
-            },
-            sort_order=7,
         ),
     ]
 
@@ -231,8 +124,7 @@ def normalize_weights(raw: dict[str, float], strategy_ids: list[str]) -> dict[st
         cleaned[sid] = max(0.0, val)
     total = sum(cleaned.values())
     if total <= 1e-12:
-        # Фолбэк: равные веса на все стратегии кроме flat
-        non_flat = [s for s in strategy_ids if s != "flat"] or list(strategy_ids)
+        non_flat = [s for s in strategy_ids if s not in ("flat", "random_benchmark")] or list(strategy_ids)
         w = round(1.0 / len(non_flat), 4)
         return {s: (w if s in non_flat else 0.0) for s in strategy_ids}
     return {s: round(v / total, 4) for s, v in cleaned.items()}
@@ -249,32 +141,39 @@ def build_features_cfg(base: FeaturesCfg, overrides: Optional[dict[str, bool]] =
     return feat
 
 
+def _reset_legacy_arena_for_v3(db: Database) -> None:
+    """Однократный чистый старт Арены v3.0: удаляет устаревшие счета/сделки v2, сохраняя кэш свечей и оценки источников."""
+    with db.tx():
+        for tbl in (
+            "accounts", "portfolio_state", "positions", "bets",
+            "orders", "fills", "rejected_signals", "snapshots", "risk_events",
+        ):
+            db.execute(f"DELETE FROM {tbl}")
+        # Сбрасываем старые таймеры, веса и калибратор, но оставляем schema_version и телеметрию LLM
+        db.execute(
+            "DELETE FROM meta WHERE key LIKE 'bar:%' OR key LIKE 'partial:%' "
+            "OR key LIKE 'timer:%' OR key LIKE 'meta_%' OR key LIKE 'acct:%' "
+            "OR key IN ('features_json', 'calibrator_bins', 'mkt_funding_samples_json')"
+        )
+        db.set_meta("arena_generation", ARENA_GENERATION)
+
+
 def ensure_default_accounts(db: Database, cfg: Settings, strategy_ids: list[str], now: Optional[float] = None) -> list[dict]:
-    """Создаёт недостающие дефолтные счета в таблице accounts, не затирая уже сохранённые настройки."""
+    """Гарантирует наличие чистой 5-счётной Арены v3.0 (при первом запуске поверх старой БД v2 выполняет чистый старт)."""
     ts = now if now is not None else time.time()
+    gen = db.get_meta("arena_generation")
+    if gen != ARENA_GENERATION:
+        _reset_legacy_arena_for_v3(db)
+
     existing = {r["id"]: r for r in db.query("SELECT * FROM accounts")}
     base_feats = cfg.features.toggle_dict()
-
-    # Для main подхватываем существующий meta['features_json'] при первом создании записи accounts
-    main_legacy_raw = db.get_meta("features_json")
-    main_legacy_feats: dict[str, bool] = {}
-    if main_legacy_raw:
-        try:
-            parsed = json.loads(main_legacy_raw)
-            if isinstance(parsed, dict):
-                main_legacy_feats = {k: bool(v) for k, v in parsed.items() if k in base_feats}
-        except Exception:
-            pass
 
     with db.tx():
         for spec in default_account_specs():
             if spec.id in existing:
                 continue
             feats = dict(base_feats)
-            if spec.id == DEFAULT_ACCOUNT_ID and main_legacy_feats:
-                feats.update(main_legacy_feats)
-            else:
-                feats.update({k: bool(v) for k, v in spec.feature_overrides.items() if k in base_feats})
+            feats.update({k: bool(v) for k, v in spec.feature_overrides.items() if k in base_feats})
 
             if spec.weight_mode == "fixed":
                 weights = normalize_weights(spec.weights, strategy_ids)

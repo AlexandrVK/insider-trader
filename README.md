@@ -1,7 +1,27 @@
-# Autonomous Crypto Paper-Trading Bot v2.0.10
+# Autonomous Crypto Paper-Trading Bot v3.0.0
 
 Исследовательская автономная система **виртуальной (paper)** торговли криптовалютами 24/7.
 **Реальных ордеров, торговых API-ключей и обещаний прибыли в проекте нет.** Класс `LiveExecutor` намеренно не реализован — оставлен только интерфейс `Executor`.
+
+---
+
+## Архитектура v3.0 (результат 7-летнего Walk-Forward + Holdout исследования)
+
+По итогам локального 7-летнего USD-M Futures (2020–2026) и 9-летнего Spot (2017–2026) бэктеста (с Walk-Forward волнами, неприкосновенным Holdout, Ablation Study и проверкой мезо-циклов в `research/`) все исторически убыточные базовые стратегии (`ema_trend`, `macd_trend`, `donchian_breakout`, `rsi_mean_rev`, `bb_mean_rev`, `momentum`, `funding_carry`) отключены, а Арена запущена с чистого листа вокруг **доказанного ядра + чистого forward-теста Copytrading и LLM**:
+
+- **Ядро стратегий:** `vol_squeeze_breakout` (60% — 5/5 плюсовых волн, DSR 0.60, `+0.102R` на Train / WF_OOS / Holdout) + `cross_sectional_momentum` (40% — диверсификатор в Bear Trend и Macro Stress).
+- **Трёхуровневые циклы (`v2_regime_matrix` + `meso_cycles`):**
+  1. Микро `1h` (`v2_regime`: `LOW_VOL_RANGE` / `TRENDING` / `HIGH_VOL_SPIKE` / `TRANSITIONAL`).
+  2. Макро `1d` BTC (`bull_trend` / `bear_trend` / `sideways` / `macro_stress` — пауза пробоев в `macro_stress`, 0.5x риск XSec в `bull_trend` и `macro_stress`).
+  3. Мезо `7d/30d/90d`: защита шортов (0.5x) при рыночной капитуляции фандинга (`MktFund7d < -0.005%`) + буст (+25%) для `vol_squeeze_breakout` при двухмасштабном сжатии волатильности BTC (`7d/30d < 0.85` и `30d/90d < 0.90`).
+- **Косвенные фильтры (`indirect_filters`):** вето против потока стакана (`signed OBI < -0.15`), при перегретом базисе перп/спот (`> 25 bps`) и невыгодном фандинге (`> 0.05%/8ч`).
+- **Риск и исполнение:** риск `0.75%` на сделку, `max 4` позиции, **`max 2` в одну сторону**, портфельный **стоп-кран** (`-2.5%` или `4 стопа` за 24ч → пауза 12ч), **Maker-First** на вход и на лимитные выходы `take_profit`/`partial_tp`.
+- **5 сфокусированных счетов Paper Trading Arena (`bot/accounts.py`):**
+  1. `main` — `Alpha Meso v3` (VolSqueeze 60% + XSec 40%, все циклы и косвенные фильтры, без ИИ-вето).
+  2. `alpha_core_base` — A/B контроль без `meso_cycles`.
+  3. `alpha_with_ai` — A/B контроль с включённым каскадом 4 ИИ-аналитиков (`ai_review=True`).
+  4. `copytrading_live` — чистый forward-тест топ-трейдеров Hyperliquid.
+  5. `alpha_plus_copy` — гибрид `Alpha Meso v3` + Hyperliquid Копитрейдинг.
 
 ---
 
@@ -108,6 +128,7 @@ python -m bot remote-report  # запрос отчёта с удалённого
 ---
 
 ## История версий (Changelog)
+- **v3.0.0:** чистый старт Paper Trading Arena (5 сфокусированных счетов: `main`, `alpha_core_base`, `alpha_with_ai`, `copytrading_live`, `alpha_plus_copy`) по итогам 7-летнего Walk-Forward + Holdout исследования (`research/`); отключены убыточные стратегии (`ema_trend`, `macd_trend`, `donchian_breakout`, `rsi_mean_rev`, `bb_mean_rev`, `momentum`, `funding_carry`); добавлена стратегия-чемпион `vol_squeeze_breakout`, трёхуровневые циклы (`v2_regime_matrix`, `macro_1d`, `meso_cycles`), косвенные фильтры (`indirect_filters`), Maker-выход для `take_profit`/`partial_tp`, лимит `max_same_dir_positions=2` и портфельный стоп-кран (`-2.5%` / `4 стопа` за 24ч → пауза 12ч).
 - **v2.0.10:** в веб-панель ([bot/web.py](bot/web.py)) добавлены интерактивные всплывающие подсказки при наведении мыши на каждый переключатель блока «Технологии и модули» (с расшифровкой термина, механикой работы и эффектом выключения); в `README.md` добавлен подробный справочник всех 13 технологий и переключателей; на сервере включена строгая RFC 8259 сериализация JSON (`NaN`/`Infinity` → `null`) для `/api/agent/report`, `/api/status` и `/analytics.json`; добавлен облачный скрипт ежедневного ИИ-аудита на почту (`gas-report/`).
 - **v2.0.9:** таймеры ребалансировки `MetaSelector` (`meta_last_rebalance_ts` + `meta_weights_json`), 4-часовых сканеров (`cross_sectional_momentum`, `funding_carry`) и 15-минутных снимков портфеля (`snapshots`) теперь сохраняются и восстанавливаются из SQLite/S3 между перезапусками Render (частые редеплои больше не вызывают лишние ребалансировки и внеочередные входы).
 - **v2.0.8:** обеспечена полная сохранность самообучения в SQLite и S3-бэкапе между рестартами Render: `SourceRegistry` восстанавливает накопленные `alpha/beta` Thompson Sampling из `source_evals`, `ConfidenceCalibrator` сохраняет и загружает корзины калибровки (`meta.calibrator_bins`), `LLMProvider` сохраняет и восстанавливает телеметрию ИИ (`meta.llm_stats`).

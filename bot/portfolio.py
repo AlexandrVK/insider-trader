@@ -188,7 +188,12 @@ class Portfolio:
         return len(ps), sum(p.notional(self._px(p, prices)) for p in ps)
 
     def weight(self, sid: str) -> float:
-        return self.allocations.get(sid, 1.0 / (len(self.allocations) or 1))
+        if sid in self.allocations:
+            return self.allocations[sid]
+        if sid == "copy_hyperliquid":
+            non_flat = sum(v for k, v in self.allocations.items() if k not in ("flat", "random_benchmark"))
+            return 1.0 if non_flat <= 1e-9 else 0.40
+        return 1.0 / (len(self.allocations) or 1)
 
     def strategy_equity(self, sid: str, prices: dict) -> float:
         open_real = sum(p.realized_pnl for p in self.positions.values() if p.strategy_id == sid)

@@ -73,7 +73,14 @@ class PaperExecutor(Executor):
             return self._reject(req, "empty_book")
         liquidity = "taker"
         if req.reduce_only:
-            w = book.walk(req.side, req.qty, None)
+            # Для лимитных фиксаций прибыли (take_profit / partial_tp) при maker_preferred моделируем Maker-выход
+            if req.maker_preferred and req.reason in ("take_profit", "partial_tp") and book.best_bid > 0 and book.best_ask > 0:
+                px = book.best_ask if req.side == "sell" else book.best_bid
+                from ..models import WalkResult
+                w = WalkResult(req.qty, px, req.qty * px, 1, "")
+                liquidity = "maker"
+            else:
+                w = book.walk(req.side, req.qty, None)
         else:
             avail = book.walk(req.side, 1e18, c.max_slippage_bps).filled
             allowed = min(req.qty, avail * c.max_participation)

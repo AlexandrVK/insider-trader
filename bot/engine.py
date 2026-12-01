@@ -28,7 +28,17 @@ from .execution.base import Executor, OrderRequest
 from .execution.paper import PaperExecutor
 from .journal import Journal
 from .market.data import TF_SEC, MarketData
-from .market.indicators import atr, closes, detect_regime, ema, log_returns, rsi
+from .market.indicators import (
+    atr,
+    closes,
+    detect_macro_1d,
+    detect_regime,
+    detect_v2_regime,
+    detect_vol_compression_cycle,
+    ema,
+    log_returns,
+    rsi,
+)
 from .market.universe import UniverseResult, select_universe
 from .ml.meta_labeler import MetaLabeler, extract_features
 from .models import MarketContext, OrderBook, Signal
@@ -274,6 +284,16 @@ class TradingEngine:
         self._btc_vol_scalar_val = 1.0
         self._btc_annual_vol = 0.0
         self._last_regime = ""
+        self._last_v2_regime = "TRANSITIONAL"
+        self._last_macro_1d = "sideways"
+        self._vol_compressed = False
+        self._vol_ratio_7_30 = 1.0
+        self._vol_ratio_30_90 = 1.0
+        self._cycle_calc_1h_ts = 0
+        self._cycle_calc_1d_ts = 0
+        self._mkt_funding_samples: list[tuple[float, float]] = self._load_mkt_funding_samples()
+        self._mkt_funding_7d = self._calc_mkt_funding_7d()
+        self._last_mkt_funding_ts = self._load_timer("timer:last_mkt_funding_ts")
 
         # Кэш внешних данных (новости, макро, ончейн, копитрейдинг)
         self._last_ext_ts = 0.0
@@ -344,6 +364,50 @@ class TradingEngine:
 
     def _save_timer(self, key: str, ts: float) -> None:
         self.db.set_meta(key, str(float(ts)))
+
+    def _load_mkt_funding_samples(self) -> list[tuple[float, float]]:
+        raw = self.db.get_meta("mkt_funding_samples_json")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return [(float(t), float(r)) for t, r in data if isinstance(t, (int, float)) and isinstance(r, (int, float))]
+        except Exception:
+            pass
+        return []
+
+    def _calc_mkt_funding_7d(self) -> float:
+        if not self._mkt_funding_samples:
+            return 0.0
+        return float(sum(r for _, r in self._mkt_funding_samples) / len(self._mkt_funding_samples))
+
+    async def _update_market_funding_7d(self, now: float) -> float:
+        """Раз в 4 часа обновляет скользящий 7-дневный средний фандинг по рынку (мезо-цикл капитуляции)."""
+        if not self.any_account_feature("meso_cycles") or not self.universe or not self.cfg.instruments.perp:
+            return self._mkt_funding_7d
+        if self._last_mkt_funding_ts and 0 <= (now - self._last_mkt_funding_ts) < 4 * 3600:
+            return self._mkt_funding_7d
+        self._last_mkt_funding_ts = now
+        self._save_timer("timer:last_mkt_funding_ts", now)
+        rates: list[float] = []
+        for sym in self.universe.symbols[:10]:
+            perp = self.hub.perp_symbol(sym)
+            if not perp:
+                continue
+            try:
+                rates.append(await self._fetch_funding_cached(perp))
+            except Exception:
+                continue
+        if rates:
+            avg_now = float(sum(rates) / len(rates))
+            cutoff = now - 7 * 86400.0
+            self._mkt_funding_samples = [(t, r) for t, r in self._mkt_funding_samples if t >= cutoff]
+            self._mkt_funding_samples.append((now, avg_now))
+            self._mkt_funding_samples = self._mkt_funding_samples[-60:]
+            self._mkt_funding_7d = self._calc_mkt_funding_7d()
+            self.db.set_meta("mkt_funding_samples_json", json.dumps(self._mkt_funding_samples))
+        return self._mkt_funding_7d
 
     def feature_enabled(self, name: str, account_id: str = DEFAULT_ACCOUNT_ID) -> bool:
         return self.get_account(account_id).feature_enabled(name)
@@ -451,7 +515,12 @@ class TradingEngine:
                 return
             async with sem:
                 try:
-                    lim = 120 if tf == "4h" else 300
+                    if tf == "1d":
+                        lim = 220
+                    elif tf == "4h":
+                        lim = 120
+                    else:
+                        lim = 760 if sym == "BTC/USDT" else 420
                     await self.md.refresh_candles(sym, tf, lim)
                     sec = TF_SEC[tf]
                     self._next_poll[key] = (now // sec + 1) * sec + 5
@@ -461,7 +530,10 @@ class TradingEngine:
                     self.stats["errors"] += 1
                     self._next_poll[key] = now + 60
 
-        await asyncio.gather(*(one(s, tf) for s in self._symbols() for tf in tfs))
+        jobs = [one(s, tf) for s in self._symbols() for tf in tfs]
+        if "1d" in self.cfg.timeframes and (self.any_account_feature("v2_regime_matrix") or self.any_account_feature("meso_cycles")):
+            jobs.append(one("BTC/USDT", "1d"))
+        await asyncio.gather(*jobs)
 
     async def refresh_external_data(self) -> None:
         """Раз в 15 минут обновляет бесплатные новости, макро и ончейн с соблюдением лимитов SourceRegistry."""
@@ -714,6 +786,7 @@ class TradingEngine:
             bet_id=p.bet_id,
             reduce_only=True,
             reason=reason,
+            maker_preferred=bool(acct.feature_enabled("maker_first") and reason in ("take_profit", "partial_tp")),
             account_id=acct.id,
         )
         res = await self.executor.submit(req)
@@ -880,7 +953,55 @@ class TradingEngine:
             ))
         return out
 
-    async def _dispatch_bar_signal(self, sig: Signal, now: float, regime: str, mtf_cache: dict[str, int]) -> None:
+    def _v2_regime_multiplier(self, strategy_id: str, v2_reg: str, macro_1d: str) -> float:
+        """v3.0 Матрица адаптации риска по микро-режиму 1h (`v2_regime`) и макрофазе 1d (`macro_1d`)."""
+        if strategy_id == "copy_hyperliquid":
+            return 1.0
+        # 1) Макрофаза 1d BTC: в Macro Stress пробои на паузе, работает только cross_sectional с риском 0.5x
+        macro_mult = 1.0
+        if macro_1d == "macro_stress":
+            if strategy_id == "cross_sectional_momentum":
+                macro_mult = 0.5
+            else:
+                return 0.0
+        elif macro_1d == "bull_trend" and strategy_id == "cross_sectional_momentum":
+            macro_mult = 0.5
+
+        # 2) Микро-режим 1h (`v2_regime`)
+        if strategy_id == "vol_squeeze_breakout":
+            if v2_reg in ("LOW_VOL_RANGE", "TRENDING"):
+                micro_mult = 1.0
+            elif v2_reg == "TRANSITIONAL":
+                micro_mult = 0.75
+            else:  # HIGH_VOL_SPIKE
+                micro_mult = 0.50
+        elif strategy_id == "cross_sectional_momentum":
+            if macro_1d == "macro_stress":
+                micro_mult = 1.0
+            elif v2_reg == "TRENDING":
+                micro_mult = 1.0
+            elif v2_reg == "TRANSITIONAL" and macro_1d == "bear_trend":
+                micro_mult = 0.75
+            else:
+                return 0.0
+        else:
+            micro_mult = 0.0 if v2_reg == "HIGH_VOL_SPIKE" else 1.0
+        return macro_mult * micro_mult
+
+    def _meso_risk_multiplier(self, strategy_id: str, direction: str) -> float:
+        """v3.0 Два доказанных мезо-цикла: капитуляция фандинга 7d + двухмасштабное сжатие волатильности BTC."""
+        if strategy_id == "copy_hyperliquid":
+            return 1.0
+        mult = 1.0
+        # 1) Рыночная капитуляция по 7d фандингу (< -0.005%) -> режем риск шортов вдвое (защита от шорт-сквиза)
+        if direction == "short" and self._mkt_funding_7d < -0.00005:
+            mult *= 0.50
+        # 2) Многомасштабное сжатие волатильности BTC (7d/30d < 0.85 и 30d/90d < 0.90) -> буст +25% для vol_squeeze
+        if strategy_id == "vol_squeeze_breakout" and self._vol_compressed:
+            mult *= 1.25
+        return mult
+
+    async def _dispatch_bar_signal(self, sig: Signal, now: float, regime: str, mtf_cache: dict[str, int], v2_reg: str = "") -> None:
         for acct in self.active_accounts():
             if not acct.accepts_strategy(sig.strategy_id):
                 continue
@@ -888,8 +1009,17 @@ class TradingEngine:
             if acct.id == DEFAULT_ACCOUNT_ID:
                 self.stats["signals"] += 1
 
-            # Этап A: режимный фильтр стратегий (трендовые не торгуют в flat, контртрендовые — только в flat)
-            if acct.feature_enabled("regime_gating") and not sig.benchmark and regime:
+            # v3.0 Матрица режимов (`v2_regime` 1h + `macro_1d` BTC) или классический `regime_gating`
+            if acct.feature_enabled("v2_regime_matrix") and not sig.benchmark:
+                sym_v2 = v2_reg or sig.regime or self._last_v2_regime
+                rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d)
+                if rmult <= 0.0:
+                    acct.stats["rejected"] += 1
+                    if acct.id == DEFAULT_ACCOUNT_ID:
+                        self.stats["rejected"] += 1
+                    acct.journal.reject(sig, [f"v2_regime_gate: {sig.strategy_id} пауза в {sym_v2}/{self._last_macro_1d}"], None)
+                    continue
+            elif acct.feature_enabled("regime_gating") and not sig.benchmark and regime:
                 if sig.strategy_id in TREND_STRATEGIES and regime in ("flat", "panic"):
                     acct.stats["rejected"] += 1
                     if acct.id == DEFAULT_ACCOUNT_ID:
@@ -903,8 +1033,8 @@ class TradingEngine:
                     acct.journal.reject(sig, [f"regime_gate: {sig.strategy_id} только в flat (сейчас {regime})"], None)
                     continue
 
-            # Этап A: MTF-фильтр старшего таймфрейма 4h для трендовых стратегий
-            if acct.feature_enabled("mtf_filter") and not sig.benchmark and sig.strategy_id in TREND_STRATEGIES:
+            # Этап A: MTF-фильтр старшего таймфрейма 4h для трендовых стратегий (кроме cross_sectional)
+            if acct.feature_enabled("mtf_filter") and not sig.benchmark and sig.strategy_id in TREND_STRATEGIES and sig.strategy_id != "cross_sectional_momentum":
                 mtf = mtf_cache.get(sig.symbol)
                 if mtf is None:
                     mtf = self._mtf_trend(sig.symbol)
@@ -916,15 +1046,26 @@ class TradingEngine:
                     acct.journal.reject(sig, [f"mtf_4h_conflict: 4h={mtf:+d}"], None)
                     continue
 
-            await self._handle_signal_for(acct, sig, now, count_signal=False, mtf_cache=mtf_cache)
+            await self._handle_signal_for(acct, sig, now, count_signal=False, mtf_cache=mtf_cache, v2_reg=v2_reg)
 
     async def generate_and_trade(self) -> None:
         if not self.universe:
             return
         now = self.clock()
-        btc_cs = self.md.closed_candles("BTC/USDT", self.cfg.strategies.timeframe, 60)
-        regime = detect_regime(btc_cs) if btc_cs else ""
-        self._last_regime = regime
+        btc_cs = self.md.closed_candles("BTC/USDT", self.cfg.strategies.timeframe, 760)
+        btc_1d = self.md.closed_candles("BTC/USDT", "1d", 220) if "1d" in self.cfg.timeframes else []
+        ts_1h = btc_cs[-1].ts if btc_cs else 0
+        ts_1d = btc_1d[-1].ts if btc_1d else 0
+        if ts_1h and ts_1h != self._cycle_calc_1h_ts:
+            self._cycle_calc_1h_ts = ts_1h
+            self._last_regime = detect_regime(btc_cs)
+            self._last_v2_regime = detect_v2_regime(btc_cs)
+            self._vol_compressed, self._vol_ratio_7_30, self._vol_ratio_30_90 = detect_vol_compression_cycle(btc_cs, btc_1d)
+        if ts_1d and ts_1d != self._cycle_calc_1d_ts:
+            self._cycle_calc_1d_ts = ts_1d
+            self._last_macro_1d = detect_macro_1d(btc_1d)
+        regime = self._last_regime
+        await self._update_market_funding_7d(now)
         self._update_vol_targeting()
 
         active = self.active_accounts()
@@ -936,7 +1077,7 @@ class TradingEngine:
         # 1. Базовые свечные стратегии вычисляются ОДИН раз и раздаются во все активные счета
         for strat in self.strategies:
             for sym in self.universe.symbols:
-                cs = self.md.closed_candles(sym, strat.timeframe, 300)
+                cs = self.md.closed_candles(sym, strat.timeframe, 420)
                 if len(cs) < strat.min_candles:
                     continue
                 key = (strat.id, sym)
@@ -951,15 +1092,29 @@ class TradingEngine:
                 sig = strat.generate(sym, cs, now)
                 if sig is None:
                     continue
-                await self._dispatch_bar_signal(sig, now, regime, mtf_cache)
+                sym_v2 = detect_v2_regime(cs) if cs else self._last_v2_regime
+                await self._dispatch_bar_signal(sig, now, regime, mtf_cache, v2_reg=sym_v2)
 
         # 2. Кросс-секционный моментум (раз в 4ч)
         for sig in await self._collect_cross_sectional_signals(now, regime):
+            sym_cs = self.md.closed_candles(sig.symbol, self.cfg.strategies.timeframe, 420)
+            sym_v2 = detect_v2_regime(sym_cs) if sym_cs else self._last_v2_regime
             for acct in active:
-                if acct.feature_enabled("cross_sectional_momentum") and acct.accepts_strategy(sig.strategy_id):
-                    await self._handle_signal_for(acct, sig, now, mtf_cache=mtf_cache)
+                if not (acct.feature_enabled("cross_sectional_momentum") and acct.accepts_strategy(sig.strategy_id)):
+                    continue
+                if acct.feature_enabled("v2_regime_matrix"):
+                    rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d)
+                    if rmult <= 0.0:
+                        acct.stats["signals"] += 1
+                        acct.stats["rejected"] += 1
+                        if acct.id == DEFAULT_ACCOUNT_ID:
+                            self.stats["signals"] += 1
+                            self.stats["rejected"] += 1
+                        acct.journal.reject(sig, [f"v2_regime_gate: xsec пауза в {sym_v2}/{self._last_macro_1d}"], None)
+                        continue
+                await self._handle_signal_for(acct, sig, now, mtf_cache=mtf_cache, v2_reg=sym_v2)
 
-        # 3. Funding Carry (раз в 4ч)
+        # 3. Funding Carry (раз в 4ч — только если стратегия явно включена)
         for sig in await self._collect_funding_carry_signals(now, regime):
             for acct in active:
                 if acct.feature_enabled("funding_alpha") and acct.accepts_strategy(sig.strategy_id):
@@ -974,6 +1129,9 @@ class TradingEngine:
             base = await self.md.context(symbol, timeframe, inst, cluster, book_symbol=exec_sym)
             if inst == "perp":
                 base.funding_rate = await self._fetch_funding_cached(exec_sym)
+                spot_px = self.prices.get(symbol)
+                if spot_px and spot_px > 0 and base.price > 0:
+                    base.basis_bps = (base.price / spot_px - 1.0) * 1e4
             self._ctx_cache[ckey] = base
         # Возвращаем копию, чтобы per-account поля (mtf_trend, vol_scalar, ml_*) не перемешивались
         return MarketContext(**{k: (dict(v) if isinstance(v, dict) else v) for k, v in base.__dict__.items()})
@@ -986,6 +1144,7 @@ class TradingEngine:
         *,
         count_signal: bool = True,
         mtf_cache: Optional[dict[str, int]] = None,
+        v2_reg: str = "",
     ) -> None:
         if count_signal:
             acct.stats["signals"] += 1
@@ -1035,6 +1194,18 @@ class TradingEngine:
             ctx.mtf_trend = 0
 
         ctx.vol_scalar = self._btc_vol_scalar_val if acct.feature_enabled("vol_targeting") else 1.0
+        ctx.v2_regime = v2_reg or self._last_v2_regime
+        ctx.macro_1d = self._last_macro_1d
+        ctx.regime_risk_mult = (
+            self._v2_regime_multiplier(sig.strategy_id, ctx.v2_regime, ctx.macro_1d)
+            if (acct.feature_enabled("v2_regime_matrix") and not sig.benchmark)
+            else 1.0
+        )
+        ctx.meso_risk_mult = (
+            self._meso_risk_multiplier(sig.strategy_id, sig.direction)
+            if (acct.feature_enabled("meso_cycles") and not sig.benchmark)
+            else 1.0
+        )
         feats = extract_features(
             confidence=sig.confidence,
             direction=sig.direction,

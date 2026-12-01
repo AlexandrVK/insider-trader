@@ -41,9 +41,10 @@ execution:
   min_notional_usd: 10.0
 
 risk:
-  risk_per_trade_pct: 1.0
+  risk_per_trade_pct: 0.75
   max_position_pct: 20.0
-  max_positions: 5
+  max_positions: 4
+  max_same_dir_positions: 2
   max_gross_exposure_pct: 100.0
   max_cluster_positions: 2
   max_cluster_exposure_pct: 35.0
@@ -51,27 +52,24 @@ risk:
   daily_loss_limit_pct: 3.0
   weekly_loss_limit_pct: 7.0
   max_drawdown_pct: 15.0
+  cb_dd_24h_pct: 2.5
+  cb_stops_24h: 4
+  cb_pause_hours: 12.0
   cooldown_losses: 3
   cooldown_minutes: 240
   max_data_age_sec: 180.0
   max_spread_bps: 15.0
   max_gap_pct: 8.0
   max_divergence_bps: 80.0
-  max_funding_rate_abs: 0.001
+  max_funding_rate_abs: 0.0005
   default_stop_atr_mult: 2.0
   blackout_minutes: 30
   blackout_windows: []
 
 strategies:
   enabled:
-    - "ema_trend"
-    - "macd_trend"
-    - "donchian_breakout"
-    - "rsi_mean_rev"
-    - "bb_mean_rev"
-    - "momentum"
+    - "vol_squeeze_breakout"
     - "cross_sectional_momentum"
-    - "funding_carry"
     - "flat"
     - "random_benchmark"
   allocations: {}
@@ -85,20 +83,25 @@ strategies:
 
 features:
   regime_gating: true
+  v2_regime_matrix: true
   mtf_filter: true
   trailing_stop: true
   fee_edge_filter: true
   obi_filter: true
+  indirect_filters: true
   maker_first: true
   closed_loop_learning: true
-  funding_alpha: true
+  funding_alpha: false
   cross_sectional_momentum: true
   vol_targeting: true
+  meso_cycles: true
   meta_labeling: true
-  ai_review: true
+  ai_review: false
   copytrading: true
   min_edge_to_cost: 3.0
   obi_veto_threshold: 0.65
+  indirect_obi_veto: 0.15
+  indirect_basis_max_bps: 25.0
   target_annual_vol: 0.20
   meta_label_min_trades: 40
 

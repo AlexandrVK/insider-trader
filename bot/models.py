@@ -147,8 +147,13 @@ class MarketContext:
     cluster: str = ""
     instrument: str = "spot"
     funding_rate: float = 0.0
+    basis_bps: float = 0.0
     obi: float = 0.0
     vol_scalar: float = 1.0
+    regime_risk_mult: float = 1.0
+    meso_risk_mult: float = 1.0
+    v2_regime: str = ""
+    macro_1d: str = ""
     mtf_trend: int = 0
     ml_scale: float = 1.0
     ml_prob: Optional[float] = None

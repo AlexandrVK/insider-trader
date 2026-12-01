@@ -213,6 +213,14 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             "recent_events": recent_ev,
             "exchange": hub.exchange_id if hub else "",
             "regime": eng._last_regime,
+            "v2_regime": eng._last_v2_regime,
+            "macro_1d": eng._last_macro_1d,
+            "meso": {
+                "mkt_funding_7d": round(eng._mkt_funding_7d, 6),
+                "vol_compressed": eng._vol_compressed,
+                "vol_ratio_7_30": eng._vol_ratio_7_30,
+                "vol_ratio_30_90": eng._vol_ratio_30_90,
+            },
             "features": acct.features_state(),
             "ml": acct.meta_labeler.status(),
             "vol_targeting": {

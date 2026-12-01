@@ -4,7 +4,18 @@ from __future__ import annotations
 from typing import Optional, Sequence
 
 from ..config import StrategiesCfg
-from ..market.indicators import bollinger, closes, detect_regime, donchian, macd, rsi
+from ..market.indicators import (
+    bb_width_series,
+    bollinger,
+    candle_flow_imbalance,
+    closes,
+    detect_regime,
+    detect_v2_regime,
+    donchian,
+    macd,
+    percentile_rank_last,
+    rsi,
+)
 from ..models import Candle, Signal
 from .base import Strategy
 from .baseline import EmaTrendStrategy, RandomEntryStrategy
@@ -172,22 +183,88 @@ class FundingCarryStrategy(Strategy):
         return None
 
 
-TREND_STRATEGIES = {"ema_trend", "macd_trend", "donchian_breakout", "momentum", "cross_sectional_momentum"}
+class VolSqueezeBreakoutStrategy(Strategy):
+    """v3.0 Ядро №1: выход из сжатия волатильности (BB Width < 30 перцентиля за 30д) + подтверждение потока."""
+    id, version, n_params = "vol_squeeze_breakout", "1.0", 3
+
+    def __init__(self, bb_period: int = 20, bb_k: float = 2.0, squeeze_pct: float = 30.0, flow_min: float = 0.08, timeframe: str = "1h"):
+        self.bb_period = bb_period
+        self.bb_k = bb_k
+        self.squeeze_pct = squeeze_pct
+        self.flow_min = flow_min
+        self.timeframe = timeframe
+        self.min_candles = 80
+
+    def generate(self, symbol: str, candles: Sequence[Candle], now: float) -> Optional[Signal]:
+        if len(candles) < self.min_candles:
+            return None
+        c = closes(candles)
+        lo, mid, hi = bollinger(c, self.bb_period, self.bb_k)
+        if not (hi[-1] > 0 and lo[-1] > 0):
+            return None
+        bbw = bb_width_series(c, self.bb_period, self.bb_k)
+        # Проверяем, было ли сжатие BB Width (< 30-го перцентиля за окно до 30д) на одном из 3 предыдущих баров
+        was_squeezed = False
+        min_rank = 100.0
+        for shift in (1, 2, 3):
+            sub = bbw[self.bb_period:len(bbw) - shift]
+            if len(sub) >= 30:
+                rk = percentile_rank_last(sub, 720)
+                min_rank = min(min_rank, rk)
+                if rk < self.squeeze_pct:
+                    was_squeezed = True
+        if not was_squeezed:
+            return None
+
+        flow = candle_flow_imbalance(candles[-1])
+        d = None
+        if c[-1] > hi[-1] and flow >= self.flow_min:
+            d = "long"
+        elif c[-1] < lo[-1] and flow <= -self.flow_min:
+            d = "short"
+        if not d:
+            return None
+
+        v2_reg = detect_v2_regime(candles)
+        return Signal(
+            strategy_id=self.id,
+            strategy_version=self.version,
+            symbol=symbol,
+            direction=d,
+            confidence=0.62,
+            timeframe=self.timeframe,
+            horizon_min=72 * 60,
+            stop_atr_mult=2.2,
+            take_atr_mult=4.8,
+            ts=now,
+            regime=v2_reg,
+            thesis=f"Пробой сжатия волатильности BB({self.bb_period},{self.bb_k}) {'вверх' if d == 'long' else 'вниз'} (rank={min_rank:.0f}%, flow={flow:+.2f})",
+            evidence=[f"bb_rank={min_rank:.1f}%", f"flow={flow:+.2f}", f"close={c[-1]:.4f}", f"v2_reg={v2_reg}"],
+            invalidation="возврат внутрь канала / ATR-стоп",
+        )
+
+
+TREND_STRATEGIES = {
+    "vol_squeeze_breakout", "cross_sectional_momentum",
+    "ema_trend", "macd_trend", "donchian_breakout", "momentum",
+}
 MEAN_REV_STRATEGIES = {"rsi_mean_rev", "bb_mean_rev"}
 
 
 def build_strategies(cfg: StrategiesCfg) -> list[Strategy]:
     tf = cfg.timeframe
     reg = {
+        "vol_squeeze_breakout": lambda: VolSqueezeBreakoutStrategy(20, 2.0, 30.0, 0.08, tf),
+        "cross_sectional_momentum": lambda: CrossSectionalMomentumStrategy(tf),
+        "flat": lambda: FlatStrategy(tf),
+        "random_benchmark": lambda: RandomEntryStrategy(cfg.random_prob, cfg.random_seed, tf),
+        # Легаси-стратегии оставлены в реестре для обратной совместимости тестов (отключены в config.yaml)
         "ema_trend": lambda: EmaTrendStrategy(cfg.ema_fast, cfg.ema_slow, tf),
         "macd_trend": lambda: MacdTrendStrategy(12, 26, 9, tf),
         "donchian_breakout": lambda: DonchianBreakoutStrategy(20, tf),
         "rsi_mean_rev": lambda: RsiMeanReversionStrategy(14, 30.0, 70.0, tf),
         "bb_mean_rev": lambda: BollingerMeanReversionStrategy(20, 2.0, tf),
         "momentum": lambda: MomentumStrategy(24, 2.5, tf),
-        "cross_sectional_momentum": lambda: CrossSectionalMomentumStrategy(tf),
         "funding_carry": lambda: FundingCarryStrategy(tf),
-        "flat": lambda: FlatStrategy(tf),
-        "random_benchmark": lambda: RandomEntryStrategy(cfg.random_prob, cfg.random_seed, tf),
     }
     return [reg[name]() for name in cfg.enabled if name in reg]

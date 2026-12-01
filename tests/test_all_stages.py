@@ -246,6 +246,7 @@ async def test_timers_and_meta_rebalance_persist_across_restart(tmp_path):
     db1 = Database(db_path)
     fake = FakeExchange(seed=7, days=10, clock=clk)
     eng1 = TradingEngine(cfg, db1, fake, clock=clk)
+    eng1.set_account_weights("main", "meta")
 
     # 1) Первичный ребаланс MetaSelector + таймеры сканеров и снимка
     w1 = eng1.meta.update_weights(regime="trend")
@@ -413,43 +414,37 @@ def test_v2_to_v3_migration_preserves_main_and_starts_new_accounts_clean(tmp_pat
     con.commit()
     con.close()
 
-    # Открываем через v3 Database + TradingEngine
+    # Открываем через v3 Database + TradingEngine -> срабатывает однократный чистый старт Арены v3.0
     clk = lambda: now_ts
     cfg = sim_settings(Settings())
     db = Database(db_path)
     fake = FakeExchange(seed=3, days=10, clock=clk)
     eng = TradingEngine(cfg, db, fake, clock=clk)
 
-    # 1) main сохранил весь прогресс
-    assert len(eng.accounts) == 8
-    assert abs(eng.main.pf.cash - 9850.5) < 1e-6
-    assert "p1" in eng.main.pf.positions
-    assert eng.main.feature_enabled("obi_filter") is False
-    assert db.one("SELECT COUNT(*) AS n FROM bets WHERE account_id='main' AND status='closed'")["n"] == 1
-    assert db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id='main'")["n"] == 1
-
-    # 2) Все новые счета стартуют с чистого листа ($10,000, 0 сделок, 0 позиций, 0 снимков)
+    # 1) Чистый старт v3.0: созданы 5 новых счетов, каждый с $10,000 и 0 сделок
+    assert len(eng.accounts) == 5
+    assert db.get_meta("arena_generation") == "v3_alpha_clean"
     for aid, acct in eng.accounts.items():
-        if aid == "main":
-            continue
         assert abs(acct.pf.cash - 10000.0) < 1e-6
         assert len(acct.pf.positions) == 0
         assert db.one("SELECT COUNT(*) AS n FROM bets WHERE account_id=?", (aid,))["n"] == 0
         assert db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id=?", (aid,))["n"] == 0
 
-    # 3) Изоляция ручных настроек и весов между счетами + сохранение через S3-бэкап
-    eng.set_feature("ai_review", False, account_id="sandbox")
-    eng.set_account_weights("sandbox", "fixed", {"macd_trend": 0.7, "ema_trend": 0.3})
-    assert eng.feature_enabled("ai_review", "sandbox") is False
-    assert eng.feature_enabled("ai_review", "active_full") is True
-    assert abs(eng.accounts["sandbox"].fixed_weights["macd_trend"] - 0.7) < 1e-3
-    assert abs(eng.accounts["sandbox"].fixed_weights["ema_trend"] - 0.3) < 1e-3
+    # 2) Изоляция ручных настроек и весов между счетами + сохранение через S3-бэкап (повторный рестарт НЕ сбрасывает!)
+    eng.set_feature("meso_cycles", False, account_id="alpha_core_base")
+    eng.set_account_weights("alpha_core_base", "fixed", {"vol_squeeze_breakout": 0.7, "cross_sectional_momentum": 0.3})
+    assert eng.feature_enabled("meso_cycles", "alpha_core_base") is False
+    assert eng.feature_enabled("meso_cycles", "main") is True
+    assert eng.feature_enabled("ai_review", "alpha_with_ai") is True
+    assert eng.feature_enabled("ai_review", "main") is False
+    assert eng.feature_enabled("copytrading", "copytrading_live") is True
+    assert abs(eng.accounts["alpha_core_base"].fixed_weights["vol_squeeze_breakout"] - 0.7) < 1e-3
 
+    # Симулируем изменение капитала на main и проверяем, что после S3-рестарта оно СОХРАНЯЕТСЯ
+    eng.main.pf.cash = 10125.5
+    eng.main.pf.save()
     lb = build_accounts_leaderboard(db, cfg)
-    assert len(lb) == 8
-    main_lb = next(x for x in lb if x["id"] == "main")
-    raw_lb = next(x for x in lb if x["id"] == "raw_algo")
-    assert main_lb["n_trades"] == 1 and raw_lb["n_trades"] == 0
+    assert len(lb) == 5
 
     raw = S3SyncManager._compact_snapshot_bytes(db_path, db=db)
     db.close()
@@ -458,10 +453,9 @@ def test_v2_to_v3_migration_preserves_main_and_starts_new_accounts_clean(tmp_pat
     restored_path.write_bytes(raw)
     db2 = Database(restored_path)
     eng2 = TradingEngine(cfg, db2, fake, clock=clk)
-    assert abs(eng2.main.pf.cash - 9850.5) < 1e-6
-    assert "p1" in eng2.main.pf.positions
-    assert eng2.feature_enabled("ai_review", "sandbox") is False
-    assert abs(eng2.accounts["sandbox"].fixed_weights["macd_trend"] - 0.7) < 1e-3
+    assert abs(eng2.main.pf.cash - 10125.5) < 1e-6
+    assert eng2.feature_enabled("meso_cycles", "alpha_core_base") is False
+    assert abs(eng2.accounts["alpha_core_base"].fixed_weights["vol_squeeze_breakout"] - 0.7) < 1e-3
     db2.close()
 
 
@@ -473,18 +467,96 @@ async def test_multi_account_arena_shared_feed_and_reports(tmp_path):
     db = Database(db_path)
     eng, clk = await simulate(cfg, days=2.5, step_sec=1800, seed=11, db=db)
     assert eng.stats["errors"] == 0
-    assert len(eng.accounts) == 8
+    assert len(eng.accounts) == 5
     # У каждого счёта свои снимки
     for aid in eng.accounts:
         cnt = db.one("SELECT COUNT(*) AS n FROM snapshots WHERE account_id=?", (aid,))["n"]
         assert cnt > 0
-    # Отчёт содержит сводку арены из 8 счетов
-    rep = build_report(db, cfg, str(tmp_path / "reports"), now=clk.now, account_id="raw_algo")
-    assert rep["account_id"] == "raw_algo"
-    assert len(rep["leaderboard"]) == 8
+    # Отчёт содержит сводку арены из 5 счетов
+    rep = build_report(db, cfg, str(tmp_path / "reports"), now=clk.now, account_id="alpha_core_base")
+    assert rep["account_id"] == "alpha_core_base"
+    assert len(rep["leaderboard"]) == 5
     md_text = open(rep["paths"]["md"], encoding="utf-8").read()
     assert "Сравнение виртуальных счетов (Арена)" in md_text
-    assert "`raw_algo`" in md_text and "`main`" in md_text
+    assert "`alpha_core_base`" in md_text and "`main`" in md_text
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_path):
+    from bot.market.indicators import detect_macro_1d, detect_v2_regime, detect_vol_compression_cycle
+    from bot.models import Candle
+    from bot.strategies.pool import VolSqueezeBreakoutStrategy
+
+    # 1) VolSqueezeBreakoutStrategy: после периода сжатия волатильности генерирует пробойный сигнал с потоком
+    candles = []
+    px = 100.0
+    # 70 баров умеренной волатильности, затем 25 баров сильного сжатия, затем пробой вверх с сильным закрытием
+    for i in range(70):
+        step = 1.5 if (i % 2 == 0) else -1.5
+        o = px
+        c = px + step
+        candles.append(Candle(i * 3600_000, o, max(o, c) + 1.0, min(o, c) - 1.0, c, 1000.0))
+        px = c
+    for i in range(70, 95):
+        o = px
+        c = px + (0.05 if i % 2 == 0 else -0.05)
+        candles.append(Candle(i * 3600_000, o, max(o, c) + 0.05, min(o, c) - 0.05, c, 1000.0))
+        px = c
+    # Пробойная свеча вверх с закрытием у самого максимума (flow ~ +0.95)
+    candles.append(Candle(95 * 3600_000, px, px + 3.0, px - 0.1, px + 2.95, 5000.0))
+
+    strat = VolSqueezeBreakoutStrategy()
+    sig = strat.generate("SOL/USDT", candles, now=95 * 3600.0)
+    assert sig is not None and sig.direction == "long" and sig.strategy_id == "vol_squeeze_breakout"
+    assert detect_v2_regime(candles) in ("LOW_VOL_RANGE", "TRENDING", "HIGH_VOL_SPIKE", "TRANSITIONAL")
+
+    # 2) detect_macro_1d: падение на -20% за 7 дней -> macro_stress
+    d_cs = [Candle(i * 86400_000, 100.0, 101.0, 99.0, 100.0, 1000.0) for i in range(60)]
+    d_cs.append(Candle(60 * 86400_000, 100.0, 100.0, 78.0, 80.0, 5000.0))
+    assert detect_macro_1d(d_cs) == "macro_stress"
+    comp, vr1, vr2 = detect_vol_compression_cycle(candles, d_cs)
+    assert isinstance(comp, bool) and vr1 > 0 and vr2 > 0
+
+    # 3) RiskEngine v3: indirect_filters (basis & flow), max_same_dir_positions=2, circuit breaker
+    cfg = Settings()
+    db = Database(tmp_path / "v3_risk.db")
+    now = [1_800_000_000.0]
+    pf = Portfolio(db, 10000.0, {"vol_squeeze_breakout": 0.6, "cross_sectional_momentum": 0.4}, clock=lambda: now[0])
+    risk = RiskEngine(cfg, pf, Journal(db, clock=lambda: now[0]), clock=lambda: now[0])
+
+    s_lg = Signal(strategy_id="vol_squeeze_breakout", symbol="SOL/USDT", direction="long", confidence=0.62, stop_atr_mult=2.2, take_atr_mult=4.8)
+    # Перегретый базис (> 25 bps) блокируется indirect_filters
+    ctx_basis = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=0.1, basis_bps=35.0)
+    dec_b = risk.evaluate(s_lg, ctx_basis, {"SOL/USDT": 100.0})
+    assert not dec_b.approved and any("indirect_overheated_basis" in r for r in dec_b.reasons)
+
+    # Встречный поток (obi = -0.25 < -0.15) блокируется indirect_filters
+    ctx_flow = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.25, basis_bps=2.0)
+    dec_f = risk.evaluate(s_lg, ctx_flow, {"SOL/USDT": 100.0})
+    assert not dec_f.approved and any("indirect_adverse_flow" in r for r in dec_f.reasons)
+
+    # Лимит max_same_dir_positions=2: открываем 2 лонга, 3-й лонг блокируется
+    pf.open_position(bet_id="b1", strategy_id="vol_squeeze_breakout", symbol="ETH/USDT", exec_symbol="ETH/USDT:USDT", cluster="c1", instrument="perp", side=1, qty=0.1, px=2000.0, fee=0.1, stop_px=1900.0, take_px=2200.0, leverage=2.0, horizon_ts=now[0] + 3600)
+    pf.open_position(bet_id="b2", strategy_id="vol_squeeze_breakout", symbol="AVAX/USDT", exec_symbol="AVAX/USDT:USDT", cluster="c2", instrument="perp", side=1, qty=5.0, px=30.0, fee=0.1, stop_px=28.0, take_px=35.0, leverage=2.0, horizon_ts=now[0] + 3600)
+    ctx_ok = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=0.2, basis_bps=2.0)
+    dec_dir = risk.evaluate(s_lg, ctx_ok, {"SOL/USDT": 100.0, "ETH/USDT:USDT": 2000.0, "AVAX/USDT:USDT": 30.0})
+    assert not dec_dir.approved and any("max_same_dir" in r for r in dec_dir.reasons)
+
+    # 4) Maker-выход для take_profit / partial_tp при maker_preferred=True
+    ob = OrderBook(ts=1.0, bids=[(99.9, 100.0)], asks=[(100.1, 100.0)])
+    async def book_fn(_s): return ob
+    async def no_sleep(_t): return None
+    ex = PaperExecutor(db, book_fn, cfg.execution, sleep=no_sleep)
+    res_tp = await ex.submit(OrderRequest(client_id="tp1", symbol="SOL/USDT", instrument="perp", side="sell", qty=1.0, ref_price=100.0, strategy_id="vol_squeeze_breakout", bet_id="b1", reduce_only=True, reason="take_profit", maker_preferred=True))
+    assert res_tp.status == "filled" and res_tp.fills[0].liquidity == "maker" and abs(res_tp.avg_px - 100.1) < 1e-6
+
+    # 5) Портфельный стоп-кран при падении >= 2.5% (и < 3.0% дневного лимита) за 24ч -> пауза 12ч
+    db.execute("INSERT INTO snapshots (account_id, ts, equity, cash, exposure, drawdown, strategy_pnl_json) VALUES (?,?,?,?,?,?,?)", ("main", now[0] - 3600, 10000.0, 10000.0, 0.0, 0.0, "{}"))
+    # Текущий equity = cash + margin(100 + 75) = cash + 175 -> при cash=9550 equity=9725 (-2.75%)
+    pf.cash = 9550.0
+    info = risk.update_state({"ETH/USDT:USDT": 2000.0, "AVAX/USDT:USDT": 30.0})
+    assert pf.paused_until >= now[0] + 11.9 * 3600 and "стоп-кран 24ч" in pf.pause_reason
     db.close()
 
 
