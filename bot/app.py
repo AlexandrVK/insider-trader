@@ -113,6 +113,7 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
                 "features": cfg.features.toggle_dict(),
                 "ml": {"active": False, "samples": 0, "min_trades": cfg.features.meta_label_min_trades, "train_acc_pct": 0.0, "last_prob": None, "blocked": 0},
                 "vol_targeting": {"btc_annual_vol": 0.0, "vol_scalar": 1.0},
+                "storm": {"active": False, "btc_ret_12h_pct": 0.0, "btc_ret_72h_pct": 0.0},
                 "ai": {
                     "enabled": cfg.ai.enabled,
                     "last_provider": "",
@@ -226,6 +227,11 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             "vol_targeting": {
                 "btc_annual_vol": eng._btc_annual_vol,
                 "vol_scalar": eng._btc_vol_scalar_val if acct.feature_enabled("vol_targeting") else 1.0,
+            },
+            "storm": {
+                "active": eng._storm_active,
+                "btc_ret_12h_pct": eng._btc_ret_12h_pct,
+                "btc_ret_72h_pct": eng._btc_ret_72h_pct,
             },
             "halted": acct.pf.halted,
             "halt_reason": acct.pf.halt_reason,

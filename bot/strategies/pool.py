@@ -245,7 +245,7 @@ class VolSqueezeBreakoutStrategy(Strategy):
 
 
 TREND_STRATEGIES = {
-    "vol_squeeze_breakout", "cross_sectional_momentum",
+    "vol_squeeze_breakout", "cross_sectional_momentum", "cascade_ignition",
     "ema_trend", "macd_trend", "donchian_breakout", "momentum",
 }
 MEAN_REV_STRATEGIES = {"rsi_mean_rev", "bb_mean_rev"}

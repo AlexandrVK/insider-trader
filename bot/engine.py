@@ -30,11 +30,14 @@ from .journal import Journal
 from .market.data import TF_SEC, MarketData
 from .market.indicators import (
     atr,
+    candle_flow_imbalance,
     closes,
     detect_macro_1d,
     detect_regime,
+    detect_storm_shock,
     detect_v2_regime,
     detect_vol_compression_cycle,
+    donchian,
     ema,
     log_returns,
     rsi,
@@ -192,6 +195,8 @@ class VirtualAccount:
     def accepts_strategy(self, strategy_id: str) -> bool:
         if strategy_id == "copy_hyperliquid":
             return self.feature_enabled("copytrading")
+        if strategy_id == "cascade_ignition":
+            return self.feature_enabled("storm_mode")
         if self.weight_mode == "fixed":
             return self.fixed_weights.get(strategy_id, 0.0) > 0.0
         return True
@@ -289,6 +294,9 @@ class TradingEngine:
         self._vol_compressed = False
         self._vol_ratio_7_30 = 1.0
         self._vol_ratio_30_90 = 1.0
+        self._storm_active = False
+        self._btc_ret_12h_pct = 0.0
+        self._btc_ret_72h_pct = 0.0
         self._cycle_calc_1h_ts = 0
         self._cycle_calc_1d_ts = 0
         self._mkt_funding_samples: list[tuple[float, float]] = self._load_mkt_funding_samples()
@@ -956,10 +964,88 @@ class TradingEngine:
             ))
         return out
 
+    async def _collect_storm_cascade_signals(self, now: float, regime: str, mtf_cache: dict[str, int]) -> list[Signal]:
+        """v3.1 Штормовой рукав `cascade_ignition` (SW2+NoLongs): работает ТОЛЬКО при активном StormDetector."""
+        if not self._storm_active or not self.any_account_feature("storm_mode") or not self.universe or not self.cfg.instruments.perp:
+            return []
+        tf = self.cfg.strategies.timeframe
+        out: list[Signal] = []
+        for sym in self.universe.symbols:
+            if sym == "BTC/USDT":
+                continue
+            perp = self.hub.perp_symbol(sym)
+            if not perp:
+                continue
+            cs = self.md.closed_candles(sym, tf, 90)
+            if len(cs) < 80:
+                continue
+            key = ("cascade_ignition", sym)
+            done = self._bar_done.get(key)
+            if done is None:
+                m = self.db.get_meta(f"bar:cascade_ignition:{sym}")
+                done = int(m) if m else 0
+            if cs[-1].ts <= done:
+                continue
+            self._bar_done[key] = cs[-1].ts
+            self.db.set_meta(f"bar:cascade_ignition:{sym}", str(cs[-1].ts))
+
+            lo24, _ = donchian(cs, 24)
+            c_now = float(cs[-1].c)
+            if lo24 <= 0 or c_now >= lo24:
+                continue
+            flow = candle_flow_imbalance(cs[-1])
+            if flow > -0.12:
+                continue
+            r_now = float(rsi(closes(cs), 14)[-1])
+            if not math.isfinite(r_now) or r_now <= 28.0:
+                continue
+            mtf = mtf_cache.get(sym)
+            if mtf is None:
+                mtf = self._mtf_trend(sym)
+                mtf_cache[sym] = mtf
+            if mtf > 0:
+                continue
+            try:
+                rate = await self._fetch_funding_cached(perp)
+            except Exception:
+                rate = 0.0
+            # Фандинг >= -0.01% означает, что толпа ещё не капитулировала (есть топливо ликвидаций)
+            if rate < -0.0001:
+                continue
+
+            out.append(Signal(
+                strategy_id="cascade_ignition",
+                strategy_version="1.0",
+                symbol=sym,
+                direction="short",
+                confidence=0.66,
+                timeframe=tf,
+                horizon_min=24 * 60,
+                stop_atr_mult=2.0,
+                take_atr_mult=4.0,
+                ts=now,
+                regime=regime,
+                thesis=(
+                    f"Штормовой каскад: BTC 12h={self._btc_ret_12h_pct:+.1f}%, "
+                    f"пробой 24h лоу ({c_now:.4f} < {lo24:.4f}), flow={flow:+.2f}, RSI={r_now:.1f}"
+                ),
+                evidence=[
+                    f"btc_12h={self._btc_ret_12h_pct:+.2f}%",
+                    f"btc_72h={self._btc_ret_72h_pct:+.2f}%",
+                    f"flow={flow:+.2f}",
+                    f"rsi={r_now:.1f}",
+                    f"funding={rate:+.4%}",
+                ],
+                invalidation="вынос выше локального ATR-стопа / завершение шторма",
+            ))
+        return out
+
     def _v2_regime_multiplier(self, strategy_id: str, v2_reg: str, macro_1d: str) -> float:
-        """v3.0 Матрица адаптации риска по микро-режиму 1h (`v2_regime`) и макрофазе 1d (`macro_1d`)."""
+        """v3.0/v3.1 Матрица адаптации риска по микро-режиму 1h (`v2_regime`) и макрофазе 1d (`macro_1d`)."""
         if strategy_id == "copy_hyperliquid":
             return 1.0
+        if strategy_id == "cascade_ignition":
+            return 0.85 if macro_1d == "macro_stress" else 1.0
         # 1) Макрофаза 1d BTC: в Macro Stress пробои на паузе, работает только cross_sectional с риском 0.5x
         macro_mult = 1.0
         if macro_1d == "macro_stress":
@@ -996,8 +1082,8 @@ class TradingEngine:
         if strategy_id == "copy_hyperliquid":
             return 1.0
         mult = 1.0
-        # 1) Рыночная капитуляция по 7d фандингу (< -0.005%) -> режем риск шортов вдвое (защита от шорт-сквиза)
-        if direction == "short" and self._mkt_funding_7d < -0.00005:
+        # 1) Рыночная капитуляция по 7d фандингу (< -0.005%) -> режем риск шортов вдвое (кроме cascade_ignition)
+        if direction == "short" and self._mkt_funding_7d < -0.00005 and strategy_id != "cascade_ignition":
             mult *= 0.50
         # 2) Многомасштабное сжатие волатильности BTC (7d/30d < 0.85 и 30d/90d < 0.90) -> буст +25% для vol_squeeze
         if strategy_id == "vol_squeeze_breakout" and self._vol_compressed:
@@ -1064,6 +1150,23 @@ class TradingEngine:
             self._last_regime = detect_regime(btc_cs)
             self._last_v2_regime = detect_v2_regime(btc_cs)
             self._vol_compressed, self._vol_ratio_7_30, self._vol_ratio_30_90 = detect_vol_compression_cycle(btc_cs, btc_1d)
+            prev_storm = self._storm_active
+            self._storm_active, self._btc_ret_12h_pct, self._btc_ret_72h_pct = detect_storm_shock(
+                btc_cs,
+                self.cfg.features.storm_btc_drop_12h_pct,
+                self.cfg.features.storm_btc_max_drop_72h_pct,
+            )
+            if self._storm_active != prev_storm:
+                self.db.log_risk_event(
+                    "storm_mode_change",
+                    {
+                        "storm_active": self._storm_active,
+                        "btc_ret_12h_pct": self._btc_ret_12h_pct,
+                        "btc_ret_72h_pct": self._btc_ret_72h_pct,
+                    },
+                    now,
+                    account_id=DEFAULT_ACCOUNT_ID,
+                )
         if ts_1d and ts_1d != self._cycle_calc_1d_ts:
             self._cycle_calc_1d_ts = ts_1d
             self._last_macro_1d = detect_macro_1d(btc_1d)
@@ -1117,7 +1220,15 @@ class TradingEngine:
                         continue
                 await self._handle_signal_for(acct, sig, now, mtf_cache=mtf_cache, v2_reg=sym_v2)
 
-        # 3. Funding Carry (раз в 4ч — только если стратегия явно включена)
+        # 3. Штормовой рукав `cascade_ignition` (ТОЛЬКО когда StormDetector=ON, после ядра A — выделенный 5-й слот)
+        for sig in await self._collect_storm_cascade_signals(now, regime, mtf_cache):
+            sym_cs = self.md.closed_candles(sig.symbol, self.cfg.strategies.timeframe, 420)
+            sym_v2 = detect_v2_regime(sym_cs) if sym_cs else self._last_v2_regime
+            for acct in active:
+                if acct.feature_enabled("storm_mode") and acct.accepts_strategy(sig.strategy_id):
+                    await self._handle_signal_for(acct, sig, now, mtf_cache=mtf_cache, v2_reg=sym_v2)
+
+        # 4. Funding Carry (раз в 4ч — только если стратегия явно включена)
         for sig in await self._collect_funding_carry_signals(now, regime):
             for acct in active:
                 if acct.feature_enabled("funding_alpha") and acct.accepts_strategy(sig.strategy_id):
@@ -1199,6 +1310,7 @@ class TradingEngine:
         ctx.vol_scalar = self._btc_vol_scalar_val if acct.feature_enabled("vol_targeting") else 1.0
         ctx.v2_regime = v2_reg or self._last_v2_regime
         ctx.macro_1d = self._last_macro_1d
+        ctx.storm_active = self._storm_active
         ctx.regime_risk_mult = (
             self._v2_regime_multiplier(sig.strategy_id, ctx.v2_regime, ctx.macro_1d)
             if (acct.feature_enabled("v2_regime_matrix") and not sig.benchmark)

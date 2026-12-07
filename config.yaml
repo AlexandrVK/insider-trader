@@ -41,18 +41,18 @@ execution:
   min_notional_usd: 10.0
 
 risk:
-  risk_per_trade_pct: 0.75
-  max_position_pct: 20.0
+  risk_per_trade_pct: 1.0
+  max_position_pct: 25.0
   max_positions: 4
   max_same_dir_positions: 2
   max_gross_exposure_pct: 100.0
   max_cluster_positions: 2
   max_cluster_exposure_pct: 35.0
   corr_threshold: 0.8
-  daily_loss_limit_pct: 3.0
-  weekly_loss_limit_pct: 7.0
-  max_drawdown_pct: 15.0
-  cb_dd_24h_pct: 2.5
+  daily_loss_limit_pct: 4.0
+  weekly_loss_limit_pct: 9.0
+  max_drawdown_pct: 20.0
+  cb_dd_24h_pct: 3.5
   cb_stops_24h: 4
   cb_pause_hours: 12.0
   cooldown_losses: 3
@@ -95,6 +95,7 @@ features:
   cross_sectional_momentum: true
   vol_targeting: true
   meso_cycles: true
+  storm_mode: true
   meta_labeling: true
   ai_review: false
   copytrading: true
@@ -102,7 +103,11 @@ features:
   obi_veto_threshold: 0.65
   indirect_obi_veto: 0.45
   indirect_basis_max_bps: 25.0
-  target_annual_vol: 0.20
+  target_annual_vol: 0.35
+  storm_btc_drop_12h_pct: 5.0
+  storm_btc_max_drop_72h_pct: 20.0
+  storm_risk_scale: 0.75
+  storm_pause_longs: true
   meta_label_min_trades: 40
 
 ai:

@@ -52,18 +52,18 @@ class ExecutionCfg(BaseModel):
 
 
 class RiskCfg(BaseModel):
-    risk_per_trade_pct: float = 0.75
-    max_position_pct: float = 20.0
+    risk_per_trade_pct: float = 1.0
+    max_position_pct: float = 25.0
     max_positions: int = 4
     max_same_dir_positions: int = 2
     max_gross_exposure_pct: float = 100.0
     max_cluster_positions: int = 2
     max_cluster_exposure_pct: float = 35.0
     corr_threshold: float = 0.8
-    daily_loss_limit_pct: float = 3.0
-    weekly_loss_limit_pct: float = 7.0
-    max_drawdown_pct: float = 15.0
-    cb_dd_24h_pct: float = 2.5
+    daily_loss_limit_pct: float = 4.0
+    weekly_loss_limit_pct: float = 9.0
+    max_drawdown_pct: float = 20.0
+    cb_dd_24h_pct: float = 3.5
     cb_stops_24h: int = 4
     cb_pause_hours: float = 12.0
     cooldown_losses: int = 3
@@ -112,6 +112,7 @@ class FeaturesCfg(BaseModel):
     cross_sectional_momentum: bool = True
     vol_targeting: bool = True
     meso_cycles: bool = True
+    storm_mode: bool = True
     # Этап C — лёгкий ML (Meta-Labeling)
     meta_labeling: bool = True
     # Внешние контуры
@@ -122,7 +123,11 @@ class FeaturesCfg(BaseModel):
     obi_veto_threshold: float = 0.65
     indirect_obi_veto: float = 0.45
     indirect_basis_max_bps: float = 25.0
-    target_annual_vol: float = 0.20
+    target_annual_vol: float = 0.35
+    storm_btc_drop_12h_pct: float = 5.0
+    storm_btc_max_drop_72h_pct: float = 20.0
+    storm_risk_scale: float = 0.75
+    storm_pause_longs: bool = True
     meta_label_min_trades: int = 40
 
     def toggle_dict(self) -> dict[str, bool]:
@@ -132,7 +137,7 @@ class FeaturesCfg(BaseModel):
                 "regime_gating", "v2_regime_matrix", "mtf_filter", "trailing_stop",
                 "fee_edge_filter", "obi_filter", "indirect_filters", "maker_first",
                 "closed_loop_learning", "funding_alpha", "cross_sectional_momentum",
-                "vol_targeting", "meso_cycles", "meta_labeling", "ai_review", "copytrading",
+                "vol_targeting", "meso_cycles", "storm_mode", "meta_labeling", "ai_review", "copytrading",
             )
         }
 

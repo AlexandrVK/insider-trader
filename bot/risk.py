@@ -88,6 +88,7 @@ class RiskEngine:
             "v2_regime": ctx.v2_regime,
             "macro_1d": ctx.macro_1d,
             "mtf_trend": ctx.mtf_trend,
+            "storm_active": ctx.storm_active,
             "ml_prob": ctx.ml_prob,
             "ml_scale": round(ctx.ml_scale, 3),
             "ml_features": dict(ctx.ml_features) if ctx.ml_features else {},
@@ -132,12 +133,22 @@ class RiskEngine:
             why.append("no_atr_or_price")
         if any(p.symbol == sig.symbol for p in pf.positions.values()):
             why.append("position_already_open")
-        if len(pf.positions) >= r.max_positions:
+
+        # v3.1 StormDetector (SW2+NoLongs): в острой фазе шторма блокируем новые LONG-входы
+        # и выделяем 1 отдельный штормовой слот под cascade_ignition, не отбирая слоты у ядра A.
+        is_storm_strat = sig.strategy_id == "cascade_ignition"
+        if feat.storm_mode and ctx.storm_active and feat.storm_pause_longs and side > 0 and not sig.benchmark and sig.strategy_id != "copy_hyperliquid":
+            why.append("storm_pause_longs")
+        max_pos_eff = r.max_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
+        max_same_dir_eff = r.max_same_dir_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
+        if len(pf.positions) >= max_pos_eff:
             why.append("max_positions")
-        if r.max_same_dir_positions > 0 and side != 0:
+        if is_storm_strat and sum(1 for p in pf.positions.values() if p.strategy_id == "cascade_ignition") >= 1:
+            why.append("max_storm_positions: 1/1")
+        if max_same_dir_eff > 0 and side != 0:
             same_dir = sum(1 for p in pf.positions.values() if p.side == side)
-            if same_dir >= r.max_same_dir_positions:
-                why.append(f"max_same_dir: {same_dir}/{r.max_same_dir_positions}")
+            if same_dir >= max_same_dir_eff:
+                why.append(f"max_same_dir: {same_dir}/{max_same_dir_eff}")
 
         # Этап A: фильтр «потенциал тейка vs комиссия + спред» (не применяется к бенчмарку и funding_carry)
         if feat.fee_edge_filter and not sig.benchmark and sig.strategy_id != "funding_carry" and ctx.atr > 0 and ctx.price > 0 and sig.take_atr_mult:
@@ -179,14 +190,17 @@ class RiskEngine:
         if not sig.benchmark:
             cycle_mult = max(0.25, min(1.35, float(ctx.regime_risk_mult) * float(ctx.meso_risk_mult)))
             qty *= cycle_mult
+            if is_storm_strat:
+                qty *= max(0.25, min(1.0, float(feat.storm_risk_scale)))
         if feat.meta_labeling and not sig.benchmark:
             qty *= max(0.0, min(1.0, ctx.ml_scale))
         notional = qty * ctx.price
+        gross_limit_pct = r.max_gross_exposure_pct + (15.0 if (is_storm_strat and feat.storm_mode) else 0.0)
         caps = {
             "risk": notional,
             "max_position": eq * r.max_position_pct / 100,
             "strategy_alloc": max(0.0, pf.strategy_equity(sig.strategy_id, prices) - pf.strategy_exposure(sig.strategy_id, prices)),
-            "gross_exposure": max(0.0, eq * r.max_gross_exposure_pct / 100 - pf.exposure(prices)),
+            "gross_exposure": max(0.0, eq * gross_limit_pct / 100 - pf.exposure(prices)),
             "liquidity": ctx.depth_usd * ex.max_participation if ctx.depth_usd else notional,
         }
         if ctx.cluster:

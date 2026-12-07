@@ -55,6 +55,7 @@ def default_account_specs() -> list[AccountSpec]:
         "cross_sectional_momentum": True,
         "vol_targeting": True,
         "meso_cycles": True,
+        "storm_mode": True,
         "meta_labeling": True,
         "ai_review": False,
         "copytrading": False,
@@ -62,8 +63,8 @@ def default_account_specs() -> list[AccountSpec]:
     return [
         AccountSpec(
             id="main",
-            name="Alpha Meso v3 — эталон (VolSqueeze 60% + XSec 40%)",
-            description="Победитель 7-летнего Walk-Forward + Holdout: VolSqueeze + Cross-Sectional, v2-режимы, Macro Stress, 2 мезо-цикла, косвенные фильтры, Maker-First (вход+TP), без ИИ-вето.",
+            name="Alpha Meso v3.1 — эталон (Vol35 + StormDetector)",
+            description="Победитель 7-летнего Walk-Forward + Holdout: VolSqueeze 60% + XSec 40% (Vol35, risk 1.0%, cap 25%), v2-режимы, 2 мезо-цикла, StormDetector (в обвал >=5%/12ч блок лонгов + выдел. 5-й штормовой слот cascade_ignition), Maker-First.",
             weight_mode="fixed",
             weights=dict(ALPHA_CORE_WEIGHTS),
             feature_overrides=dict(alpha_base_feats),
@@ -100,6 +101,7 @@ def default_account_specs() -> list[AccountSpec]:
                 "indirect_filters": False,
                 "cross_sectional_momentum": False,
                 "meso_cycles": False,
+                "storm_mode": False,
                 "copytrading": True,
             },
             sort_order=3,
@@ -171,6 +173,21 @@ def ensure_default_accounts(db: Database, cfg: Settings, strategy_ids: list[str]
     with db.tx():
         for spec in default_account_specs():
             if spec.id in existing:
+                # Бесшовная миграция новых флагов (например, storm_mode v3.1) без сброса истории и ручных правок
+                try:
+                    cur_feats = json.loads(existing[spec.id].get("features_json") or "{}")
+                except Exception:
+                    cur_feats = {}
+                changed = False
+                for fk, fval in spec.feature_overrides.items():
+                    if fk in base_feats and fk not in cur_feats:
+                        cur_feats[fk] = bool(fval)
+                        changed = True
+                if changed:
+                    db.execute(
+                        "UPDATE accounts SET features_json=? WHERE id=?",
+                        (json.dumps(cur_feats, ensure_ascii=False), spec.id),
+                    )
                 continue
             feats = dict(base_feats)
             feats.update({k: bool(v) for k, v in spec.feature_overrides.items() if k in base_feats})

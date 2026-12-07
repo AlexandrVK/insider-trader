@@ -267,6 +267,31 @@ def detect_vol_compression_cycle(btc_1h: Sequence[Candle], btc_1d: Sequence[Cand
     return compressed, round(vr_7_30, 3), round(vr_30_90, 3)
 
 
+def detect_storm_shock(
+    btc_1h: Sequence[Candle],
+    drop_12h_pct: float = 5.0,
+    max_drop_72h_pct: float = 20.0,
+) -> tuple[bool, float, float]:
+    """v3.1 Детектор штормового шока (`StormDetector`, SW2+NoLongs — проверено на 7-летнем архиве):
+      - активен, если BTC упал >= `drop_12h_pct`% за последние 12 часов (свежая волна ликвидаций),
+      - НО 72-часовое падение ещё не глубже `-max_drop_72h_pct`% (защита от поздней капитуляции).
+    Возвращает `(storm_active, btc_ret_12h_pct, btc_ret_72h_pct)`.
+    """
+    n = len(btc_1h)
+    if n < 13:
+        return False, 0.0, 0.0
+    c_now = float(btc_1h[-1].c)
+    c_12 = float(btc_1h[-13].c)
+    ret_12 = ((c_now / c_12) - 1.0) * 100.0 if c_12 > 1e-12 else 0.0
+    if n >= 73:
+        c_72 = float(btc_1h[-73].c)
+        ret_72 = ((c_now / c_72) - 1.0) * 100.0 if c_72 > 1e-12 else 0.0
+    else:
+        ret_72 = ret_12
+    active = (ret_12 <= -abs(drop_12h_pct)) and (ret_72 > -abs(max_drop_72h_pct))
+    return active, round(ret_12, 2), round(ret_72, 2)
+
+
 def correlation_clusters(series: dict[str, Sequence[float]], threshold: float = 0.8, min_len: int = 30) -> dict[str, str]:
     names = [k for k, v in series.items() if len(v) >= min_len]
     rets = {k: log_returns(series[k]) for k in names}

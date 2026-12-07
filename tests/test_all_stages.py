@@ -551,10 +551,10 @@ async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_p
     res_tp = await ex.submit(OrderRequest(client_id="tp1", symbol="SOL/USDT", instrument="perp", side="sell", qty=1.0, ref_price=100.0, strategy_id="vol_squeeze_breakout", bet_id="b1", reduce_only=True, reason="take_profit", maker_preferred=True))
     assert res_tp.status == "filled" and res_tp.fills[0].liquidity == "maker" and abs(res_tp.avg_px - 100.1) < 1e-6
 
-    # 5) Портфельный стоп-кран при падении >= 2.5% (и < 3.0% дневного лимита) за 24ч -> пауза 12ч
+    # 5) Портфельный стоп-кран при падении >= 3.5% (и < 4.0% дневного лимита) за 24ч -> пауза 12ч
     db.execute("INSERT INTO snapshots (account_id, ts, equity, cash, exposure, drawdown, strategy_pnl_json) VALUES (?,?,?,?,?,?,?)", ("main", now[0] - 3600, 10000.0, 10000.0, 0.0, 0.0, "{}"))
-    # Текущий equity = cash + margin(100 + 75) = cash + 175 -> при cash=9550 equity=9725 (-2.75%)
-    pf.cash = 9550.0
+    # Текущий equity = cash + margin(100 + 75) = cash + 175 -> при cash=9450 equity=9625 (-3.75%)
+    pf.cash = 9450.0
     info = risk.update_state({"ETH/USDT:USDT": 2000.0, "AVAX/USDT:USDT": 30.0})
     assert pf.paused_until >= now[0] + 11.9 * 3600 and "стоп-кран 24ч" in pf.pause_reason
 
@@ -572,6 +572,68 @@ async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_p
     assert "USDG/USDT" not in elig and "RLUSD/USDT" not in elig and "XNVDA/USDT" not in elig
     assert _is_pegged_stable([1.0001 + (i % 2) * 0.0002 for i in range(30)]) is True
     assert _is_pegged_stable([1.0 + (i % 2) * 0.06 for i in range(30)]) is False
+    db.close()
+
+
+def test_v31_storm_detector_pause_longs_and_dedicated_slot(tmp_path):
+    from bot.market.indicators import detect_storm_shock
+    from bot.models import Candle
+
+    # 1) detect_storm_shock: спокойный рынок -> False, падение -6% за 12ч -> True, капитуляция -25% за 72ч -> False
+    calm = [Candle(i * 3600_000, 100.0, 100.5, 99.5, 100.0, 1000.0) for i in range(80)]
+    active, r12, r72 = detect_storm_shock(calm, 5.0, 20.0)
+    assert active is False and abs(r12) < 1e-6
+
+    shock = list(calm)
+    shock[-1] = Candle(79 * 3600_000, 96.0, 96.2, 93.5, 94.0, 5000.0)  # -6% за 12ч и 72ч
+    active, r12, r72 = detect_storm_shock(shock, 5.0, 20.0)
+    assert active is True and r12 <= -5.0 and r72 > -20.0
+
+    capit = list(calm)
+    for i in range(10, 80):
+        px = 100.0 - (i - 10) * 0.35  # падает к ~75.5 (-24.5% за 72ч)
+        capit[i] = Candle(i * 3600_000, px + 0.3, px + 0.5, px - 0.5, px, 5000.0)
+    capit[-1] = Candle(79 * 3600_000, 74.0, 74.2, 70.0, 70.0, 9000.0)
+    active, r12, r72 = detect_storm_shock(capit, 5.0, 20.0)
+    assert active is False and r72 <= -20.0
+
+    # 2) RiskEngine v3.1: при storm_active=True блокирует LONG, но разрешает 5-й выделенный штормовой слот cascade_ignition
+    cfg = Settings()
+    assert cfg.features.target_annual_vol == 0.35
+    assert cfg.risk.risk_per_trade_pct == 1.0
+    assert cfg.risk.max_position_pct == 25.0
+    assert cfg.features.storm_mode is True
+
+    db = Database(tmp_path / "v31_storm.db")
+    now = 1_800_000_000.0
+    pf = Portfolio(db, 10000.0, {"vol_squeeze_breakout": 0.6, "cross_sectional_momentum": 0.4}, clock=lambda: now)
+    risk = RiskEngine(cfg, pf, Journal(db, clock=lambda: now), clock=lambda: now)
+
+    # Открываем 4 базовые позиции (2 лонга + 2 шорта — все 4 базовых слота заняты!)
+    pf.open_position(bet_id="p1", strategy_id="vol_squeeze_breakout", symbol="ETH/USDT", exec_symbol="ETH/USDT:USDT", cluster="c1", instrument="perp", side=1, qty=0.5, px=2000.0, fee=0.1, stop_px=1900.0, take_px=2200.0, leverage=2.0, horizon_ts=now + 3600)
+    pf.open_position(bet_id="p2", strategy_id="cross_sectional_momentum", symbol="SOL/USDT", exec_symbol="SOL/USDT:USDT", cluster="c2", instrument="perp", side=1, qty=10.0, px=100.0, fee=0.1, stop_px=95.0, take_px=110.0, leverage=2.0, horizon_ts=now + 3600)
+    pf.open_position(bet_id="p3", strategy_id="vol_squeeze_breakout", symbol="AVAX/USDT", exec_symbol="AVAX/USDT:USDT", cluster="c3", instrument="perp", side=-1, qty=30.0, px=30.0, fee=0.1, stop_px=32.0, take_px=26.0, leverage=2.0, horizon_ts=now + 3600)
+    pf.open_position(bet_id="p4", strategy_id="cross_sectional_momentum", symbol="LINK/USDT", exec_symbol="LINK/USDT:USDT", cluster="c4", instrument="perp", side=-1, qty=50.0, px=15.0, fee=0.1, stop_px=16.0, take_px=13.0, leverage=2.0, horizon_ts=now + 3600)
+
+    prices = {"ETH/USDT:USDT": 2000.0, "SOL/USDT:USDT": 100.0, "AVAX/USDT:USDT": 30.0, "LINK/USDT:USDT": 15.0, "NEAR/USDT": 5.0}
+
+    # В шторм базовый LONG блокируется storm_pause_longs
+    s_lg = Signal(strategy_id="cross_sectional_momentum", symbol="NEAR/USDT", direction="long", confidence=0.65, stop_atr_mult=2.2, take_atr_mult=3.8)
+    ctx_st = MarketContext(symbol="NEAR/USDT", price=5.0, atr=0.15, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.2, basis_bps=0.0, storm_active=True)
+    dec_lg = risk.evaluate(s_lg, ctx_st, prices)
+    assert not dec_lg.approved and "storm_pause_longs" in dec_lg.reasons
+
+    # А штормовой SHORT cascade_ignition ПРОХОДИТ в выделенный 5-й слот (даже когда 4 базовых слота и 2 шорта уже заняты!)
+    s_st = Signal(strategy_id="cascade_ignition", symbol="NEAR/USDT", direction="short", confidence=0.66, stop_atr_mult=2.0, take_atr_mult=4.0)
+    dec_st = risk.evaluate(s_st, ctx_st, prices)
+    assert dec_st.approved and dec_st.notional > 0 and dec_st.checks.get("storm_active") is True
+
+    # Второй одновременный шорт cascade_ignition блокируется (лимит 1 штормовой слот)
+    pf.open_position(bet_id="p5", strategy_id="cascade_ignition", symbol="NEAR/USDT", exec_symbol="NEAR/USDT:USDT", cluster="c5", instrument="perp", side=-1, qty=100.0, px=5.0, fee=0.1, stop_px=5.3, take_px=4.4, leverage=2.0, horizon_ts=now + 3600)
+    s_st2 = Signal(strategy_id="cascade_ignition", symbol="ADA/USDT", direction="short", confidence=0.66, stop_atr_mult=2.0, take_atr_mult=4.0)
+    ctx_st2 = MarketContext(symbol="ADA/USDT", price=0.5, atr=0.02, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.2, basis_bps=0.0, storm_active=True)
+    dec_st2 = risk.evaluate(s_st2, ctx_st2, {**prices, "NEAR/USDT:USDT": 5.0, "ADA/USDT": 0.5})
+    assert not dec_st2.approved and any("max_storm_positions" in r for r in dec_st2.reasons)
     db.close()
 
 
