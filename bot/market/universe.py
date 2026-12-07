@@ -8,13 +8,32 @@ import re
 import time
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from ..config import UniverseCfg
 from ..exchange.adapter import ExchangeAdapter
-from .indicators import correlation_clusters, suspicious_volume_ratio
+from .indicators import correlation_clusters, log_returns, suspicious_volume_ratio
 
 log = logging.getLogger("bot.universe")
-STABLES = {"USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "EUR", "EURI", "GBP", "AEUR", "USDE", "PYUSD", "XUSD", "USD1", "UST"}
+STABLES = {
+    "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "EUR", "EURI", "GBP",
+    "AEUR", "USDE", "PYUSD", "XUSD", "USD1", "UST", "USDG", "RLUSD", "USDS", "GHO",
+    "FRAX", "CRVUSD", "USDY", "EURC", "EURT", "PAXG", "XAUT", "USDD", "LUSD", "SUSD",
+}
 _LEVERAGED = re.compile(r"(UP|DOWN|BULL|BEAR|[235][LS])$")
+_TOKENIZED_STOCK = re.compile(r"^X[A-Z]{4,6}$")
+
+
+def _is_pegged_stable(daily_closes: list[float]) -> bool:
+    """Математический детектор стейблкоинов: цена привязана к $1 (0.97..1.03) и дневная волатильность < 0.5%."""
+    if len(daily_closes) < 14:
+        return False
+    arr = np.asarray(daily_closes[-30:], dtype=float)
+    med = float(np.median(arr))
+    if not (0.97 <= med <= 1.03):
+        return False
+    rets = log_returns(arr)
+    return len(rets) >= 10 and float(np.std(rets)) < 0.005
 
 
 @dataclass
@@ -40,15 +59,27 @@ def _eligible(markets: dict, cfg: UniverseCfg) -> list[str]:
             continue
         if _LEVERAGED.search(base) and len(base) > 4:
             continue
+        if _TOKENIZED_STOCK.match(base):
+            continue
         out.append(sym)
     return out
 
 
-async def select_universe(ex: ExchangeAdapter, cfg: UniverseCfg, now: float | None = None) -> UniverseResult:
+async def select_universe(
+    ex: ExchangeAdapter, cfg: UniverseCfg, now: float | None = None, require_perp: bool = False
+) -> UniverseResult:
     now = now or time.time()
     res = UniverseResult([], ts=now)
     markets = await ex.load_markets()
     cand = _eligible(markets, cfg)
+    if require_perp:
+        kept = []
+        for s in cand:
+            if ex.perp_symbol(s) is not None:
+                kept.append(s)
+            else:
+                res.rejected[s] = "нет перп-контракта"
+        cand = kept
     tickers = await ex.fetch_tickers(cand)
     ranked = sorted(((s, t) for s, t in tickers.items() if s in cand), key=lambda st: -st[1].quote_volume)
     for s, t in ranked:
@@ -69,6 +100,8 @@ async def select_universe(ex: ExchangeAdapter, cfg: UniverseCfg, now: float | No
                 daily = await ex.fetch_ohlcv(sym, "1d", None, cfg.min_history_days + 10)
                 if len(daily) < cfg.min_history_days:
                     return sym, f"история {len(daily)} дн. < {cfg.min_history_days}", {}
+                if _is_pegged_stable([c.c for c in daily]):
+                    return sym, "автофильтр стейблкоина (peg ~$1, vol < 0.5%)", {}
                 wash = suspicious_volume_ratio(daily)
                 if wash > cfg.wash_volume_ratio:
                     return sym, f"подозрение на накрутку объёма ({wash:.0%} дней)", {}

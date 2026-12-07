@@ -487,7 +487,9 @@ class TradingEngine:
         now = self.clock()
         if not force and self.universe and now - self._uni_ts < self.cfg.universe.refresh_minutes * 60:
             return
-        self.universe = await select_universe(self.hub, self.cfg.universe, now)
+        self.universe = await select_universe(
+            self.hub, self.cfg.universe, now, require_perp=bool(self.cfg.instruments.perp)
+        )
         self._uni_ts = now
         self.db.set_meta("universe", self.universe.to_json())
 
@@ -880,7 +882,8 @@ class TradingEngine:
                 continue
             c = closes(cs[-25:])
             vol = float(np.std(log_returns(c))) * math.sqrt(24.0)
-            if vol <= 1e-6:
+            # Защита от привязанных токенов/стейблкоинов: 24h волатильность должна быть >= 0.3%
+            if vol < 0.003:
                 continue
             rel = (c[-1] / c[0] - 1.0) - btc_ret
             z = rel / vol

@@ -100,7 +100,7 @@ features:
   copytrading: true
   min_edge_to_cost: 3.0
   obi_veto_threshold: 0.65
-  indirect_obi_veto: 0.15
+  indirect_obi_veto: 0.45
   indirect_basis_max_bps: 25.0
   target_annual_vol: 0.20
   meta_label_min_trades: 40

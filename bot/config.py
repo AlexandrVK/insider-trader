@@ -120,7 +120,7 @@ class FeaturesCfg(BaseModel):
     # Пороговые параметры технологий
     min_edge_to_cost: float = 3.0
     obi_veto_threshold: float = 0.65
-    indirect_obi_veto: float = 0.15
+    indirect_obi_veto: float = 0.45
     indirect_basis_max_bps: float = 25.0
     target_annual_vol: float = 0.20
     meta_label_min_trades: int = 40

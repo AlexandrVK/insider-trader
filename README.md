@@ -1,4 +1,4 @@
-# Autonomous Crypto Paper-Trading Bot v3.0.0
+# Autonomous Crypto Paper-Trading Bot v3.0.1
 
 Исследовательская автономная система **виртуальной (paper)** торговли криптовалютами 24/7.
 **Реальных ордеров, торговых API-ключей и обещаний прибыли в проекте нет.** Класс `LiveExecutor` намеренно не реализован — оставлен только интерфейс `Executor`.
@@ -128,6 +128,7 @@ python -m bot remote-report  # запрос отчёта с удалённого
 ---
 
 ## История версий (Changelog)
+- **v3.0.1:** по итогам живого аудита обвала и повторной 7-летней верификации (`research/verify_v301.py`): в [`bot/market/universe.py`](bot/market/universe.py) добавлены расширенный список стейблкоинов (`USDG`, `RLUSD` и др.), математический peg-детектор (`$0.97..$1.03`, `vol < 0.5%`), исключение токенизированных акций (`XNVDA` и др.) и обязательное наличие перп-контракта при `perp=true`; в `cross_sectional_momentum` добавлен порог волатильности `>= 0.3%/24ч`; порог `indirect_obi_veto` откалиброван до `0.45` (подтверждено ростом WF_OOS Sharpe с `1.33` до `1.51`).
 - **v3.0.0:** чистый старт Paper Trading Arena (5 сфокусированных счетов: `main`, `alpha_core_base`, `alpha_with_ai`, `copytrading_live`, `alpha_plus_copy`) по итогам 7-летнего Walk-Forward + Holdout исследования (`research/`); отключены убыточные стратегии (`ema_trend`, `macd_trend`, `donchian_breakout`, `rsi_mean_rev`, `bb_mean_rev`, `momentum`, `funding_carry`); добавлена стратегия-чемпион `vol_squeeze_breakout`, трёхуровневые циклы (`v2_regime_matrix`, `macro_1d`, `meso_cycles`), косвенные фильтры (`indirect_filters`), Maker-выход для `take_profit`/`partial_tp`, лимит `max_same_dir_positions=2` и портфельный стоп-кран (`-2.5%` / `4 стопа` за 24ч → пауза 12ч).
 - **v2.0.10:** в веб-панель ([bot/web.py](bot/web.py)) добавлены интерактивные всплывающие подсказки при наведении мыши на каждый переключатель блока «Технологии и модули» (с расшифровкой термина, механикой работы и эффектом выключения); в `README.md` добавлен подробный справочник всех 13 технологий и переключателей; на сервере включена строгая RFC 8259 сериализация JSON (`NaN`/`Infinity` → `null`) для `/api/agent/report`, `/api/status` и `/analytics.json`; добавлен облачный скрипт ежедневного ИИ-аудита на почту (`gas-report/`).
 - **v2.0.9:** таймеры ребалансировки `MetaSelector` (`meta_last_rebalance_ts` + `meta_weights_json`), 4-часовых сканеров (`cross_sectional_momentum`, `funding_carry`) и 15-минутных снимков портфеля (`snapshots`) теперь сохраняются и восстанавливаются из SQLite/S3 между перезапусками Render (частые редеплои больше не вызывают лишние ребалансировки и внеочередные входы).

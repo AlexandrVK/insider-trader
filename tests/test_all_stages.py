@@ -531,8 +531,8 @@ async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_p
     dec_b = risk.evaluate(s_lg, ctx_basis, {"SOL/USDT": 100.0})
     assert not dec_b.approved and any("indirect_overheated_basis" in r for r in dec_b.reasons)
 
-    # Встречный поток (obi = -0.25 < -0.15) блокируется indirect_filters
-    ctx_flow = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.25, basis_bps=2.0)
+    # Встречный поток (obi = -0.50 < -0.45) блокируется indirect_filters
+    ctx_flow = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.50, basis_bps=2.0)
     dec_f = risk.evaluate(s_lg, ctx_flow, {"SOL/USDT": 100.0})
     assert not dec_f.approved and any("indirect_adverse_flow" in r for r in dec_f.reasons)
 
@@ -557,6 +557,21 @@ async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_p
     pf.cash = 9550.0
     info = risk.update_state({"ETH/USDT:USDT": 2000.0, "AVAX/USDT:USDT": 30.0})
     assert pf.paused_until >= now[0] + 11.9 * 3600 and "стоп-кран 24ч" in pf.pause_reason
+
+    # 6) v3.0.1 Автофильтр универсума: отсекает стейблкоины (USDG, RLUSD, peg ~$1) и токенизированные акции (XNVDA)
+    from bot.market.universe import _eligible, _is_pegged_stable
+    mock_mkts = {
+        "BTC/USDT": {"spot": True, "quote": "USDT", "base": "BTC", "active": True},
+        "XRP/USDT": {"spot": True, "quote": "USDT", "base": "XRP", "active": True},
+        "USDG/USDT": {"spot": True, "quote": "USDT", "base": "USDG", "active": True},
+        "RLUSD/USDT": {"spot": True, "quote": "USDT", "base": "RLUSD", "active": True},
+        "XNVDA/USDT": {"spot": True, "quote": "USDT", "base": "XNVDA", "active": True},
+    }
+    elig = _eligible(mock_mkts, cfg.universe)
+    assert "BTC/USDT" in elig and "XRP/USDT" in elig
+    assert "USDG/USDT" not in elig and "RLUSD/USDT" not in elig and "XNVDA/USDT" not in elig
+    assert _is_pegged_stable([1.0001 + (i % 2) * 0.0002 for i in range(30)]) is True
+    assert _is_pegged_stable([1.0 + (i % 2) * 0.06 for i in range(30)]) is False
     db.close()
 
 
