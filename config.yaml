@@ -108,6 +108,7 @@ features:
   storm_btc_max_drop_72h_pct: 20.0
   storm_risk_scale: 0.75
   storm_pause_longs: true
+  storm_pause_shorts: true
   meta_label_min_trades: 40
 
 ai:

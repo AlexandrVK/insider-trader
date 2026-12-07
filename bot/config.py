@@ -128,6 +128,7 @@ class FeaturesCfg(BaseModel):
     storm_btc_max_drop_72h_pct: float = 20.0
     storm_risk_scale: float = 0.75
     storm_pause_longs: bool = True
+    storm_pause_shorts: bool = True
     meta_label_min_trades: int = 40
 
     def toggle_dict(self) -> dict[str, bool]:

@@ -89,6 +89,7 @@ class RiskEngine:
             "macro_1d": ctx.macro_1d,
             "mtf_trend": ctx.mtf_trend,
             "storm_active": ctx.storm_active,
+            "pump_active": ctx.pump_active,
             "ml_prob": ctx.ml_prob,
             "ml_scale": round(ctx.ml_scale, 3),
             "ml_features": dict(ctx.ml_features) if ctx.ml_features else {},
@@ -134,11 +135,15 @@ class RiskEngine:
         if any(p.symbol == sig.symbol for p in pf.positions.values()):
             why.append("position_already_open")
 
-        # v3.1 StormDetector (SW2+NoLongs): в острой фазе шторма блокируем новые LONG-входы
-        # и выделяем 1 отдельный штормовой слот под cascade_ignition, не отбирая слоты у ядра A.
+        # v3.1/v3.1.1 Двусторонний StormDetector (SW2+NoLongs + E1b):
+        # - в обвал (-5%/12ч) блокируем новые LONG и открываем 5-й штормовой слот под cascade_ignition;
+        # - в вертикальный памп (+5%/12ч) блокируем новые SHORT (защита от шорт-сквиза).
         is_storm_strat = sig.strategy_id == "cascade_ignition"
-        if feat.storm_mode and ctx.storm_active and feat.storm_pause_longs and side > 0 and not sig.benchmark and sig.strategy_id != "copy_hyperliquid":
-            why.append("storm_pause_longs")
+        if feat.storm_mode and not sig.benchmark and sig.strategy_id != "copy_hyperliquid":
+            if ctx.storm_active and feat.storm_pause_longs and side > 0:
+                why.append("storm_pause_longs")
+            if ctx.pump_active and feat.storm_pause_shorts and side < 0:
+                why.append("storm_pause_shorts")
         max_pos_eff = r.max_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
         max_same_dir_eff = r.max_same_dir_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
         if len(pf.positions) >= max_pos_eff:

@@ -576,13 +576,18 @@ async def test_v3_vol_squeeze_cycles_indirect_maker_tp_and_circuit_breaker(tmp_p
 
 
 def test_v31_storm_detector_pause_longs_and_dedicated_slot(tmp_path):
-    from bot.market.indicators import detect_storm_shock
+    from bot.market.indicators import detect_pump_shock, detect_storm_shock
     from bot.models import Candle
 
-    # 1) detect_storm_shock: спокойный рынок -> False, падение -6% за 12ч -> True, капитуляция -25% за 72ч -> False
+    # 1) detect_storm_shock & detect_pump_shock: спокойный рынок -> False, -6% -> storm, +6% -> pump, капитуляция -25% -> False
     calm = [Candle(i * 3600_000, 100.0, 100.5, 99.5, 100.0, 1000.0) for i in range(80)]
     active, r12, r72 = detect_storm_shock(calm, 5.0, 20.0)
     assert active is False and abs(r12) < 1e-6
+    assert detect_pump_shock(calm, 5.0, 20.0) is False
+
+    pump = list(calm)
+    pump[-1] = Candle(79 * 3600_000, 102.0, 106.5, 101.8, 106.0, 6000.0)  # +6% за 12ч
+    assert detect_pump_shock(pump, 5.0, 20.0) is True
 
     shock = list(calm)
     shock[-1] = Candle(79 * 3600_000, 96.0, 96.2, 93.5, 94.0, 5000.0)  # -6% за 12ч и 72ч
@@ -622,6 +627,12 @@ def test_v31_storm_detector_pause_longs_and_dedicated_slot(tmp_path):
     ctx_st = MarketContext(symbol="NEAR/USDT", price=5.0, atr=0.15, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.2, basis_bps=0.0, storm_active=True)
     dec_lg = risk.evaluate(s_lg, ctx_st, prices)
     assert not dec_lg.approved and "storm_pause_longs" in dec_lg.reasons
+
+    # v3.1.1 (E1b): при резком пампе BTC (pump_active=True) базовый SHORT блокируется storm_pause_shorts
+    s_sh = Signal(strategy_id="cross_sectional_momentum", symbol="NEAR/USDT", direction="short", confidence=0.65, stop_atr_mult=2.2, take_atr_mult=3.8)
+    ctx_pmp = MarketContext(symbol="NEAR/USDT", price=5.0, atr=0.15, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp", obi=-0.2, basis_bps=0.0, pump_active=True)
+    dec_sh = risk.evaluate(s_sh, ctx_pmp, prices)
+    assert not dec_sh.approved and "storm_pause_shorts" in dec_sh.reasons
 
     # А штормовой SHORT cascade_ignition ПРОХОДИТ в выделенный 5-й слот (даже когда 4 базовых слота и 2 шорта уже заняты!)
     s_st = Signal(strategy_id="cascade_ignition", symbol="NEAR/USDT", direction="short", confidence=0.66, stop_atr_mult=2.0, take_atr_mult=4.0)

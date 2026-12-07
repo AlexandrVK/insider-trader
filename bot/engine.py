@@ -33,6 +33,7 @@ from .market.indicators import (
     candle_flow_imbalance,
     closes,
     detect_macro_1d,
+    detect_pump_shock,
     detect_regime,
     detect_storm_shock,
     detect_v2_regime,
@@ -295,6 +296,7 @@ class TradingEngine:
         self._vol_ratio_7_30 = 1.0
         self._vol_ratio_30_90 = 1.0
         self._storm_active = False
+        self._pump_active = False
         self._btc_ret_12h_pct = 0.0
         self._btc_ret_72h_pct = 0.0
         self._cycle_calc_1h_ts = 0
@@ -1151,16 +1153,23 @@ class TradingEngine:
             self._last_v2_regime = detect_v2_regime(btc_cs)
             self._vol_compressed, self._vol_ratio_7_30, self._vol_ratio_30_90 = detect_vol_compression_cycle(btc_cs, btc_1d)
             prev_storm = self._storm_active
+            prev_pump = self._pump_active
             self._storm_active, self._btc_ret_12h_pct, self._btc_ret_72h_pct = detect_storm_shock(
                 btc_cs,
                 self.cfg.features.storm_btc_drop_12h_pct,
                 self.cfg.features.storm_btc_max_drop_72h_pct,
             )
-            if self._storm_active != prev_storm:
+            self._pump_active = detect_pump_shock(
+                btc_cs,
+                self.cfg.features.storm_btc_drop_12h_pct,
+                self.cfg.features.storm_btc_max_drop_72h_pct,
+            )
+            if self._storm_active != prev_storm or self._pump_active != prev_pump:
                 self.db.log_risk_event(
                     "storm_mode_change",
                     {
                         "storm_active": self._storm_active,
+                        "pump_active": self._pump_active,
                         "btc_ret_12h_pct": self._btc_ret_12h_pct,
                         "btc_ret_72h_pct": self._btc_ret_72h_pct,
                     },
@@ -1311,6 +1320,7 @@ class TradingEngine:
         ctx.v2_regime = v2_reg or self._last_v2_regime
         ctx.macro_1d = self._last_macro_1d
         ctx.storm_active = self._storm_active
+        ctx.pump_active = self._pump_active
         ctx.regime_risk_mult = (
             self._v2_regime_multiplier(sig.strategy_id, ctx.v2_regime, ctx.macro_1d)
             if (acct.feature_enabled("v2_regime_matrix") and not sig.benchmark)

@@ -156,6 +156,7 @@ class MarketContext:
     macro_1d: str = ""
     mtf_trend: int = 0
     storm_active: bool = False
+    pump_active: bool = False
     ml_scale: float = 1.0
     ml_prob: Optional[float] = None
     ml_features: dict = field(default_factory=dict)

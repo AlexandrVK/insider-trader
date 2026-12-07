@@ -292,6 +292,29 @@ def detect_storm_shock(
     return active, round(ret_12, 2), round(ret_72, 2)
 
 
+def detect_pump_shock(
+    btc_1h: Sequence[Candle],
+    rise_12h_pct: float = 5.0,
+    max_rise_72h_pct: float = 20.0,
+) -> bool:
+    """v3.1.1 Симметричная защита от шорт-сквиза (E1b — 6/6 на 7-летнем архиве + Full15):
+      - активна, если BTC вырос >= `rise_12h_pct`% за 12 часов (и 72ч рост < `max_rise_72h_pct`%),
+      - блокирует новые SHORT-входы базовых стратегий без догона пампа лонгом.
+    """
+    n = len(btc_1h)
+    if n < 13:
+        return False
+    c_now = float(btc_1h[-1].c)
+    c_12 = float(btc_1h[-13].c)
+    ret_12 = ((c_now / c_12) - 1.0) * 100.0 if c_12 > 1e-12 else 0.0
+    if n >= 73:
+        c_72 = float(btc_1h[-73].c)
+        ret_72 = ((c_now / c_72) - 1.0) * 100.0 if c_72 > 1e-12 else 0.0
+    else:
+        ret_72 = ret_12
+    return (ret_12 >= abs(rise_12h_pct)) and (ret_72 < abs(max_rise_72h_pct))
+
+
 def correlation_clusters(series: dict[str, Sequence[float]], threshold: float = 0.8, min_len: int = 30) -> dict[str, str]:
     names = [k for k, v in series.items() if len(v) >= min_len]
     rets = {k: log_returns(series[k]) for k in names}
