@@ -119,7 +119,10 @@ copytrading:
   enabled: true
   provider: "hyperliquid"
   refresh_hours: 24
-  tracked_max: 10
+  tracked_max: 25
+  min_consensus: 3
+  consensus_window_min: 240
+  signal_cooldown_hours: 12.0
   copy_delay_min: 3
   min_decisive: 15
   min_score: 0.5

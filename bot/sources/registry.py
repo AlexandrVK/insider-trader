@@ -47,6 +47,7 @@ class SourceRegistry:
             SourceSpec("exchange_public", "exchange", 600, "CCXT public market data, free"),
             SourceSpec("coindesk_rss", "news", 10, "Public RSS feed"),
             SourceSpec("cointelegraph_rss", "news", 10, "Public RSS feed"),
+            SourceSpec("decrypt_rss", "news", 10, "Public RSS feed"),
             SourceSpec("google_news_rss", "news", 15, "Public RSS search"),
             SourceSpec("alternative_me_fng", "macro", 10, "Free public API"),
             SourceSpec("defillama", "onchain", 30, "Free public API"),

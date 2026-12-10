@@ -72,13 +72,20 @@ class SignalAggregator:
         for s in ai_signals:
             if s.analyst == "risk_critic" and s.direction == "flat" and s.confidence >= 0.75:
                 return None
-            w = weights.get(s.analyst, 0.35)
-            sgn = 1.0 if s.direction == "long" else (-1.0 if s.direction == "short" else 0.0)
-            score += sgn * self.calibrator.calibrate(s.confidence) * w
-            total_w += w
             extra_sources.extend(s.source_ids)
             if s.thesis:
                 extra_evidence.append(f"{s.analyst}: {s.thesis[:80]}")
+            # Нейтральное воздержание (flat) не должно размывать знаменатель total_w и вызывать ложное вето
+            if s.direction not in ("long", "short"):
+                continue
+            src_ws = [weights[sid] for sid in s.source_ids if sid in weights]
+            if src_ws:
+                w = max(0.10, min(0.60, (sum(src_ws) / len(src_ws)) * len(weights) * 0.35))
+            else:
+                w = weights.get(s.analyst, 0.35)
+            sgn = 1.0 if s.direction == "long" else -1.0
+            score += sgn * self.calibrator.calibrate(s.confidence) * w
+            total_w += w
 
         norm = score / total_w if total_w > 0 else 0.0
         if abs(norm) < 0.15:

@@ -152,7 +152,10 @@ class CopyTradingCfg(BaseModel):
     enabled: bool = True
     provider: str = "hyperliquid"
     refresh_hours: int = 24
-    tracked_max: int = 10
+    tracked_max: int = 25
+    min_consensus: int = 3
+    consensus_window_min: int = 240
+    signal_cooldown_hours: float = 12.0
     copy_delay_min: int = 3
     min_decisive: int = 15
     min_score: float = 0.5

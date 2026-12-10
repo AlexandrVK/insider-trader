@@ -514,7 +514,7 @@ function buildPrompt_(statusLines, analyticsContext, md, maxMdChars, arenaInfo, 
     ? [
         '- Основной счёт отчёта: `copytrading_live` (' + primaryName + ').',
         '- Это чистый forward-тест копитрейдинга топ-трейдеров Hyperliquid (`strategy_id=copy_hyperliquid`, источник `hyperliquid_copy`).',
-        '- Раз в сутки бот отбирает до 10 устойчивых трейдеров (week/month/allTime + Wilson bound) и раз в минуту опрашивает их позиции; при согласованном входе >= 2 трейдеров сигнал идёт в RiskEngine.',
+        '- Раз в сутки бот отбирает до 25 активных прибыльных трейдеров (day/week/month/allTime, оборот 5–500x) и раз в минуту опрашивает их позиции; при согласованном входе/доливке >= 3 трейдеров за скользящее 4ч окно (без конфликта направлений) сигнал идёт в RiskEngine.',
         '- Вес `flat=100%` (и нули у `vol_squeeze_breakout`, `cross_sectional_momentum`) — это ШТАТНАЯ конфигурация: алго-стратегии намеренно выключены, чтобы тестировать чистый копитрейдинг.',
         '- Флаги `ai_review=false`, `mtf_filter=false`, `v2_regime_matrix=false`, `indirect_filters=false`, `meso_cycles=false` — тоже намеренные настройки для чистоты эксперимента; НЕ предлагай их включать без веской причины.',
         '- Активная защита исполнения: RiskEngine, `maker_first` (вход + TP), `trailing_stop` (БУ +1.5 ATR, 50% TP +2.5 ATR, Chandelier), `fee_edge_filter` (>=3x), `obi_filter`, `vol_targeting`, портфельный стоп-кран (-2.5% / 4 стопа за 24ч -> пауза 12ч).',

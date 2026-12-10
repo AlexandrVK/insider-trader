@@ -275,7 +275,14 @@ class TradingEngine:
             self.llm.attach_db(db)
         self.ai_suite = AIAnalystSuite(self.llm)
         self.copy_source = (
-            HyperliquidCopySource(cfg.copytrading.tracked_max, cfg.copytrading.min_score, cfg.copytrading.copy_delay_min)
+            HyperliquidCopySource(
+                cfg.copytrading.tracked_max,
+                cfg.copytrading.min_score,
+                cfg.copytrading.copy_delay_min,
+                min_consensus=cfg.copytrading.min_consensus,
+                consensus_window_min=cfg.copytrading.consensus_window_min,
+                signal_cooldown_hours=cfg.copytrading.signal_cooldown_hours,
+            )
             if cfg.copytrading.enabled
             else None
         )
@@ -430,7 +437,12 @@ class TradingEngine:
         state = acct.set_feature(name, enabled)
         if name == "copytrading" and enabled and self.copy_source is None:
             self.copy_source = HyperliquidCopySource(
-                self.cfg.copytrading.tracked_max, self.cfg.copytrading.min_score, self.cfg.copytrading.copy_delay_min
+                self.cfg.copytrading.tracked_max,
+                self.cfg.copytrading.min_score,
+                self.cfg.copytrading.copy_delay_min,
+                min_consensus=self.cfg.copytrading.min_consensus,
+                consensus_window_min=self.cfg.copytrading.consensus_window_min,
+                signal_cooldown_hours=self.cfg.copytrading.signal_cooldown_hours,
             )
         if name == "ai_review" and enabled and self.llm is None:
             self.llm = LLMProvider(cache_ttl_sec=self.cfg.ai.cache_ttl_sec)
@@ -610,14 +622,18 @@ class TradingEngine:
         if not self.copy_source or not self.any_account_feature("copytrading"):
             return
         now = self.clock()
-        if now - self._last_copy_refresh_ts >= self.cfg.copytrading.refresh_hours * 3600:
-            self._last_copy_refresh_ts = now
+        refresh_sec = self.cfg.copytrading.refresh_hours * 3600
+        if now - self._last_copy_refresh_ts >= refresh_sec:
             if self.sources.can_request("hyperliquid_copy"):
                 try:
                     tracked = await asyncio.to_thread(self.copy_source.refresh_traders)
+                    self._last_copy_refresh_ts = now
                     log.info("Hyperliquid copytrading: обновлено трейдеров", extra={"count": len(tracked)})
-                except Exception:
+                except Exception as e:
+                    # Повторная попытка через 15 минут вместо суточного простоя при разовом сбое
+                    self._last_copy_refresh_ts = now - max(0.0, refresh_sec - 900.0)
                     self.sources.record_failure("hyperliquid_copy")
+                    log.warning("Hyperliquid refresh_traders ошибка, повтор через 15м", extra={"error": str(e)[:120]})
                     return
 
         if not self.copy_source.tracked or (now - self._last_copy_poll_ts < 60.0):
@@ -633,8 +649,15 @@ class TradingEngine:
 
         uni_syms = set(self.universe.symbols) if self.universe else set()
         for sig in copy_signals:
-            if uni_syms and sig.symbol not in uni_syms:
-                continue
+            # Разрешаем любую ликвидную монету с перп-контрактом на бирже (не только топ-12 универсума)
+            if sig.symbol not in uni_syms:
+                if not self.hub.perp_symbol(sig.symbol):
+                    continue
+                if len(self.md.closed_candles(sig.symbol, sig.timeframe, 20)) < 16:
+                    try:
+                        await self.md.refresh_candles(sig.symbol, sig.timeframe, 60)
+                    except Exception:
+                        continue
             for acct in self.active_accounts():
                 if acct.feature_enabled("copytrading"):
                     await self._handle_signal_for(acct, sig, now)

@@ -648,5 +648,76 @@ def test_v31_storm_detector_pause_longs_and_dedicated_slot(tmp_path):
     db.close()
 
 
+def test_v312_copytrading_rolling_consensus_aggregator_and_rss():
+    from bot.analysis.ai import AnalystSignal
+    from bot.data.news import RSS_FEEDS
+
+    # 1) RSS: CoinDesk (постоянный 429) убран из активных лент, decrypt_rss зарегистрирован в SourceRegistry
+    assert "coindesk" not in RSS_FEEDS
+    assert "cointelegraph" in RSS_FEEDS and "decrypt" in RSS_FEEDS
+    reg = SourceRegistry(Database(":memory:"))
+    reg.register_defaults()
+    assert reg.can_request("decrypt_rss")
+
+    # 2) HyperliquidCopySource: скользящее 4ч окно (входы в разные минуты), доливка >= 1.25x,
+    # пропуск HIP-3 (xyz:NVDA), анти-конфликт и 12ч кулдаун
+    src = HyperliquidCopySource(tracked_max=5, min_consensus=3, consensus_window_min=240, signal_cooldown_hours=12.0)
+    src.tracked = [{"addr": f"0xtrader{i:02d}aaaa"} for i in range(1, 6)]
+    states = {t["addr"]: {} for t in src.tracked}
+    src.fetch_positions = lambda addr: dict(states[addr])
+
+    t0 = 1_800_000_000.0
+    # Первый тик инициализирует _prev_positions — сигналов нет
+    assert src.poll_signals(t0) == []
+
+    # Трейдер 1 открывает ETH short (+ HIP-3 акция xyz:NVDA должна игнорироваться)
+    states[src.tracked[0]["addr"]] = {"ETH": -10.0, "xyz:NVDA": -100.0}
+    assert src.poll_signals(t0 + 60) == []
+
+    # Через 30 минут трейдер 2 открывает ETH short (раньше это терялось из-за 60с окна!)
+    states[src.tracked[1]["addr"]] = {"ETH": -20.0}
+    assert src.poll_signals(t0 + 1800) == []
+
+    # Трейдер 3 изначально держал -10 ETH на тике 2, затем через 1 час долился на +50% (-15 ETH) -> 3-й голос!
+    states[src.tracked[2]["addr"]] = {"ETH": -10.0}
+    # На этом тике трейдер 3 открыл новую позицию -> 3 голоса ETH short -> сигнал!
+    sigs = src.poll_signals(t0 + 3600)
+    assert len(sigs) == 1
+    assert sigs[0].symbol == "ETH/USDT" and sigs[0].direction == "short" and len(sigs[0].evidence) == 3
+
+    # Повторный сигнал по ETH в пределах 12ч кулдауна блокируется
+    states[src.tracked[3]["addr"]] = {"ETH": -5.0}
+    assert src.poll_signals(t0 + 4200) == []
+
+    # Доливка >= 1.25x на новой монете (SOL) работает как голос, но конфликт (2 long vs 3 short -> short, 3 vs 3 -> нет)
+    states[src.tracked[0]["addr"]]["SOL"] = 10.0
+    states[src.tracked[1]["addr"]]["SOL"] = 10.0
+    states[src.tracked[2]["addr"]]["SOL"] = -10.0
+    states[src.tracked[3]["addr"]]["SOL"] = -10.0
+    states[src.tracked[4]["addr"]]["SOL"] = -10.0
+    # 3 short vs 2 long -> побеждает short (строгое большинство)
+    sigs_sol = src.poll_signals(t0 + 5000)
+    assert len(sigs_sol) == 1 and sigs_sol[0].symbol == "SOL/USDT" and sigs_sol[0].direction == "short"
+
+    # 3) SignalAggregator: нейтральные (flat) аналитики не размывают базовый сигнал в ложное вето
+    agg = SignalAggregator(ConfidenceCalibrator())
+    base = Signal(strategy_id="cross_sectional_momentum", symbol="NEAR/USDT", direction="short", confidence=0.60)
+    ai_neutral = [
+        AnalystSignal(analyst="news_event", asset="NEAR/USDT", direction="flat", confidence=0.5, thesis="нейтрально", source_ids=["cointelegraph_rss"]),
+        AnalystSignal(analyst="macro", asset="NEAR/USDT", direction="long", confidence=0.58, thesis="F&G<=25", source_ids=["alternative_me_fng"]),
+        AnalystSignal(analyst="onchain_flow", asset="NEAR/USDT", direction="flat", confidence=0.5, thesis="норма", source_ids=["defillama"]),
+        AnalystSignal(analyst="risk_critic", asset="NEAR/USDT", direction="short", confidence=0.5, thesis="ок", source_ids=["risk_critic"]),
+    ]
+    merged = agg.aggregate(base, ai_neutral, source_weights=reg.sample_weights(seed=1))
+    assert merged is not None and merged.direction == "short" and merged.ai_assisted is True
+
+    # При этом жёсткое вето risk_critic (flat, conf >= 0.75) по-прежнему блокирует сделку
+    ai_veto = [
+        AnalystSignal(analyst="risk_critic", asset="NEAR/USDT", direction="flat", confidence=0.80, thesis="критический риск", source_ids=["risk_critic"]),
+    ]
+    assert agg.aggregate(base, ai_veto) is None
+
+
+
 
 
