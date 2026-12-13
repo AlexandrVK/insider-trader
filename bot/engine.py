@@ -662,6 +662,16 @@ class TradingEngine:
                 if acct.feature_enabled("copytrading"):
                     await self._handle_signal_for(acct, sig, now)
 
+    def _open_perp_symbols(self) -> list[str]:
+        syms: list[str] = []
+        seen: set[str] = set()
+        for acct in self.accounts.values():
+            for p in acct.pf.positions.values():
+                if p.exec_symbol and p.exec_symbol != p.symbol and p.exec_symbol not in seen:
+                    syms.append(p.exec_symbol)
+                    seen.add(p.exec_symbol)
+        return syms
+
     async def update_marks(self) -> None:
         syms = self._symbols()
         if not syms:
@@ -669,7 +679,40 @@ class TradingEngine:
         tickers = await self.hub.fetch_tickers(syms)
         self.md.ingest_tickers(tickers)
         for s, t in tickers.items():
-            self.prices[s] = t.mid
+            if t.mid > 0:
+                self.prices[s] = t.mid
+
+        # Отдельно обновляем тикеры открытых перп-позиций (spot и swap нельзя смешивать в одном fetch_tickers)
+        perp_syms = self._open_perp_symbols()
+        perp_set = set(perp_syms)
+        for k in [k for k in self.prices if ":" in k and k not in perp_set]:
+            del self.prices[k]
+        if not perp_syms:
+            return
+        perp_tickers: dict = {}
+        try:
+            perp_tickers = await self.hub.fetch_tickers(perp_syms)
+        except Exception as e:
+            log.debug("batch fetch_tickers для перпов не удался, фоллбэк на fetch_ticker", extra={"error": str(e)[:120]})
+        if perp_tickers:
+            self.md.ingest_tickers(perp_tickers)
+            for s, t in perp_tickers.items():
+                if t.mid > 0:
+                    self.prices[s] = t.mid
+        for es in perp_syms:
+            t_batch = perp_tickers.get(es)
+            if t_batch and t_batch.mid > 0:
+                continue
+            try:
+                t = await self.hub.fetch_ticker(es)
+                if t.mid > 0:
+                    self.md.ingest_tickers({es: t})
+                    self.prices[es] = t.mid
+                    continue
+            except Exception:
+                pass
+            # Если перп-тикер недоступен — удаляем устаревший ключ, чтобы сработал fallback на свежий спот p.symbol
+            self.prices.pop(es, None)
 
     def _mtf_trend(self, symbol: str) -> int:
         """Направление старшего таймфрейма 4h по EMA20/EMA50: +1 (вверх), -1 (вниз), 0 (нейтрально)."""
@@ -1435,7 +1478,7 @@ class TradingEngine:
         acct.stats["opened"] += 1
         if acct.id == DEFAULT_ACCOUNT_ID:
             self.stats["opened"] += 1
-        self.prices.setdefault(exec_sym, ctx.price)
+        self.prices[exec_sym] = res.avg_px or ctx.price
         if acct.id == DEFAULT_ACCOUNT_ID:
             await self._notify(
                 f"OPEN {sig.symbol} ({sig.direction.upper()}, {inst}) | px={res.avg_px:.4f} | "

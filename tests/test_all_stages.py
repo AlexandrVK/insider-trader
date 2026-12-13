@@ -718,6 +718,113 @@ def test_v312_copytrading_rolling_consensus_aggregator_and_rss():
     assert agg.aggregate(base, ai_veto) is None
 
 
+def test_v313_perp_mark_prices_update_and_stop_trigger(tmp_path):
+    """Регрессия: exec_symbol перп-позиций (SOL/USDT:USDT) обновляется в update_marks() отдельно от спота,
+    триггерит стоп/MAE без рестарта, чистится после закрытия и откатывается на спот при сбое перп-тикера."""
+    import asyncio
+    from bot.engine import TradingEngine
+    from bot.exchange.adapter import BadSymbol
+    from bot.market.universe import UniverseResult
+
+    cfg = sim_settings(Settings(storage={"db_path": str(tmp_path / "perp_marks.db")}))
+    db = Database(cfg.storage.db_path)
+    t_now = [1_800_000_000.0]
+    ex = FakeExchange(clock=lambda: t_now[0], days=5)
+    ex.paths["SOL/USDT"][:] = 100.0
+
+    batch_calls: list[list[str]] = []
+    orig_fetch_tickers = ex.fetch_tickers
+    orig_fetch_ticker = ex.fetch_ticker
+    fail_perp = [False]
+
+    async def spy_fetch_tickers(symbols=None):
+        syms = list(symbols or [])
+        batch_calls.append(syms)
+        # Спот и перп не должны смешиваться в одном batch-запросе (ограничение Bybit/OKX)
+        has_spot = any(":" not in s for s in syms)
+        has_perp = any(":" in s for s in syms)
+        assert not (has_spot and has_perp), f"Смешанный batch fetch_tickers: {syms}"
+        if fail_perp[0] and has_perp:
+            raise BadSymbol("perp batch unavailable")
+        return await orig_fetch_tickers(symbols)
+
+    async def spy_fetch_ticker(symbol):
+        if fail_perp[0] and ":" in symbol:
+            raise BadSymbol("perp ticker unavailable")
+        return await orig_fetch_ticker(symbol)
+
+    ex.fetch_tickers = spy_fetch_tickers
+    ex.fetch_ticker = spy_fetch_ticker
+
+    async def no_sleep(_s):
+        pass
+
+    eng = TradingEngine(cfg, db, ex, clock=lambda: t_now[0], sleep=no_sleep)
+    eng.universe = UniverseResult(["BTC/USDT", "SOL/USDT"], {"BTC/USDT": "c0", "SOL/USDT": "c1"}, {}, t_now[0])
+
+    async def run():
+        # 1) Перп-шорт открывается по 100, стоп 104, self.prices["SOL/USDT:USDT"] сначала равен цене входа 100
+        acct = eng.main
+        bet_id = "bet_perp_stop_1"
+        sig = Signal(strategy_id="cross_sectional_momentum", symbol="SOL/USDT", direction="short", confidence=0.65, stop_atr_mult=2.0, take_atr_mult=3.5)
+        ctx = MarketContext(symbol="SOL/USDT", price=100.0, atr=2.0, spread_bps=2.0, data_age_sec=1.0, depth_usd=500000.0, instrument="perp")
+        dec = acct.risk.evaluate(sig, ctx, {"SOL/USDT": 100.0})
+        assert dec.approved
+        acct.journal.open_bet(bet_id, sig, dec, ctx, 100.0, 5.0, 0.1, 0.0)
+        acct.pf.open_position(
+            bet_id=bet_id, strategy_id="cross_sectional_momentum", symbol="SOL/USDT", exec_symbol="SOL/USDT:USDT",
+            cluster="c1", instrument="perp", side=-1, qty=5.0, px=100.0, fee=0.1,
+            stop_px=104.0, take_px=93.0, leverage=2.0, horizon_ts=t_now[0] + 36 * 3600, ts=t_now[0],
+        )
+        eng.prices["SOL/USDT:USDT"] = 100.0
+
+        # Цена уходит вверх к 102 (внутри стопа) -> update_marks должен обновить SOL/USDT:USDT и зафиксировать MAE=-2%
+        ex.paths["SOL/USDT"][:] = 102.0
+        await eng.update_marks()
+        assert eng.prices["SOL/USDT:USDT"] == pytest.approx(102.0)
+        await eng.manage_positions()
+        assert len(acct.pf.positions) == 1
+
+        # Цена пробивает стоп 104 -> 105 -> должен сработать stop, а не висеть до horizon!
+        ex.paths["SOL/USDT"][:] = 105.0
+        await eng.update_marks()
+        assert eng.prices["SOL/USDT:USDT"] == pytest.approx(105.0)
+        await eng.manage_positions()
+        assert len(acct.pf.positions) == 0
+        row = db.one("SELECT exit_reason, mae_pct FROM bets WHERE id=?", (bet_id,))
+        assert row["exit_reason"] == "stop"
+        assert row["mae_pct"] < -4.0
+
+        # На следующем update_marks закрытый ключ SOL/USDT:USDT очищается
+        await eng.update_marks()
+        assert "SOL/USDT:USDT" not in eng.prices
+
+        # 2) Фоллбэк: если перп-тикеры на бирже недоступны, протухшая цена удаляется и стоп срабатывает по споту
+        ex.paths["SOL/USDT"][:] = 100.0
+        bet_id2 = "bet_perp_fallback_2"
+        acct.journal.open_bet(bet_id2, sig, dec, ctx, 100.0, 5.0, 0.1, 0.0)
+        acct.pf.open_position(
+            bet_id=bet_id2, strategy_id="cross_sectional_momentum", symbol="SOL/USDT", exec_symbol="SOL/USDT:USDT",
+            cluster="c1", instrument="perp", side=-1, qty=5.0, px=100.0, fee=0.1,
+            stop_px=104.0, take_px=93.0, leverage=2.0, horizon_ts=t_now[0] + 36 * 3600, ts=t_now[0],
+        )
+        eng.prices["SOL/USDT:USDT"] = 100.0
+        fail_perp[0] = True
+        ex.paths["SOL/USDT"][:] = 106.0
+        await eng.update_marks()
+        assert "SOL/USDT:USDT" not in eng.prices
+        assert eng.prices["SOL/USDT"] == pytest.approx(106.0)
+        await eng.manage_positions()
+        assert len(acct.pf.positions) == 0
+        row2 = db.one("SELECT exit_reason, mae_pct FROM bets WHERE id=?", (bet_id2,))
+        assert row2["exit_reason"] == "stop"
+        assert row2["mae_pct"] < -5.0
+
+    asyncio.run(run())
+    db.close()
+
+
+
 
 
 
