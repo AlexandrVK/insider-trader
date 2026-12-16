@@ -192,7 +192,7 @@ class Portfolio:
             return self.allocations[sid]
         if sid == "copy_hyperliquid":
             non_flat = sum(v for k, v in self.allocations.items() if k not in ("flat", "random_benchmark"))
-            return 1.0 if non_flat <= 1e-9 else 0.40
+            return 1.0 if non_flat <= 1e-9 else 0.25
         if sid == "cascade_ignition":
             return 0.25
         return 1.0 / (len(self.allocations) or 1)

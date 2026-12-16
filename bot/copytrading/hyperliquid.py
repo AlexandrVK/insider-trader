@@ -225,8 +225,7 @@ class HyperliquidCopySource(CopySource):
                     continue
                 old = prev.get(coin, 0.0)
                 is_open_or_flip = (old == 0.0 and szi != 0.0) or (old * szi < 0)
-                is_scale_in = (old != 0.0 and old * szi > 0 and abs(szi) >= abs(old) * 1.25)
-                if not (is_open_or_flip or is_scale_in):
+                if not is_open_or_flip:
                     continue
                 direction = "long" if szi > 0 else "short"
                 sym = f"{coin}/USDT"

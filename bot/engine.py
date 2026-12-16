@@ -540,7 +540,7 @@ class TradingEngine:
             async with sem:
                 try:
                     if tf == "1d":
-                        lim = 220
+                        lim = 400
                     elif tf == "4h":
                         lim = 120
                     else:
@@ -784,8 +784,8 @@ class TradingEngine:
                         if (p.side > 0 and be_px > p.stop_px) or (p.side < 0 and be_px < p.stop_px):
                             p.stop_px = be_px
 
-                    # 2) Для трендовых стратегий: частичная фиксация 50% на +2.5 ATR и Chandelier Trailing Stop
-                    if p.strategy_id in TREND_STRATEGIES:
+                    # 2) Для трендовых стратегий и copy_hyperliquid: частичная фиксация 50% на +2.5 ATR и Chandelier Trailing Stop
+                    if p.strategy_id in TREND_STRATEGIES or p.strategy_id == "copy_hyperliquid":
                         partial_key = f"partial:{p.id}"
                         partial_done = self.db.get_meta(partial_key) == "1"
                         if not partial_done and gain >= 2.5 * cur_atr and p.qty * px >= self.cfg.execution.min_notional_usd * 2.2:
@@ -1108,17 +1108,20 @@ class TradingEngine:
             ))
         return out
 
-    def _v2_regime_multiplier(self, strategy_id: str, v2_reg: str, macro_1d: str) -> float:
-        """v3.0/v3.1 Матрица адаптации риска по микро-режиму 1h (`v2_regime`) и макрофазе 1d (`macro_1d`)."""
+    def _v2_regime_multiplier(self, strategy_id: str, v2_reg: str, macro_1d: str, direction: str = "") -> float:
+        """v3.0/v3.2 Матрица адаптации риска по микро-режиму 1h (`v2_regime`) и макрофазе 1d (`macro_1d`)."""
         if strategy_id == "copy_hyperliquid":
-            return 1.0
+            return 0.5 if macro_1d == "macro_stress" else 1.0
         if strategy_id == "cascade_ignition":
             return 0.85 if macro_1d == "macro_stress" else 1.0
-        # 1) Макрофаза 1d BTC: в Macro Stress пробои на паузе, работает только cross_sectional с риском 0.5x
+        # 1) Макрофаза 1d BTC: в Macro Stress лонги пробоев на паузе, шорты VolSqueeze разрешены на 0.5x,
+        # cross_sectional работает на 0.5x (лонги при BTC 72h <= -6% блокирует RiskEngine).
         macro_mult = 1.0
         if macro_1d == "macro_stress":
             if strategy_id == "cross_sectional_momentum":
                 macro_mult = 0.5
+            elif strategy_id == "vol_squeeze_breakout" and direction == "short" and self.cfg.features.vs_short_stress_mult > 0:
+                return float(self.cfg.features.vs_short_stress_mult)
             else:
                 return 0.0
         elif macro_1d == "bull_trend" and strategy_id == "cross_sectional_momentum":
@@ -1166,10 +1169,10 @@ class TradingEngine:
             if acct.id == DEFAULT_ACCOUNT_ID:
                 self.stats["signals"] += 1
 
-            # v3.0 Матрица режимов (`v2_regime` 1h + `macro_1d` BTC) или классический `regime_gating`
+            # v3.0/v3.2 Матрица режимов (`v2_regime` 1h + `macro_1d` BTC) или классический `regime_gating`
             if acct.feature_enabled("v2_regime_matrix") and not sig.benchmark:
                 sym_v2 = v2_reg or sig.regime or self._last_v2_regime
-                rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d)
+                rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d, sig.direction)
                 if rmult <= 0.0:
                     acct.stats["rejected"] += 1
                     if acct.id == DEFAULT_ACCOUNT_ID:
@@ -1210,7 +1213,7 @@ class TradingEngine:
             return
         now = self.clock()
         btc_cs = self.md.closed_candles("BTC/USDT", self.cfg.strategies.timeframe, 760)
-        btc_1d = self.md.closed_candles("BTC/USDT", "1d", 220) if "1d" in self.cfg.timeframes else []
+        btc_1d = self.md.closed_candles("BTC/USDT", "1d", 400) if "1d" in self.cfg.timeframes else []
         ts_1h = btc_cs[-1].ts if btc_cs else 0
         ts_1d = btc_1d[-1].ts if btc_1d else 0
         if ts_1h and ts_1h != self._cycle_calc_1h_ts:
@@ -1284,7 +1287,7 @@ class TradingEngine:
                 if not (acct.feature_enabled("cross_sectional_momentum") and acct.accepts_strategy(sig.strategy_id)):
                     continue
                 if acct.feature_enabled("v2_regime_matrix"):
-                    rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d)
+                    rmult = self._v2_regime_multiplier(sig.strategy_id, sym_v2, self._last_macro_1d, sig.direction)
                     if rmult <= 0.0:
                         acct.stats["signals"] += 1
                         acct.stats["rejected"] += 1
@@ -1354,8 +1357,16 @@ class TradingEngine:
             except Exception as e:
                 log.warning("ИИ-проверка пропущена из-за ошибки", extra={"error": str(e)[:120]})
 
-        inst = "perp" if (sig.strategy_id == "funding_carry" or sig.direction == "short" or not self.cfg.instruments.spot) else "spot"
-        exec_sym = sig.symbol if inst == "spot" else self.hub.perp_symbol(sig.symbol)
+        # v3.2 Perp-First: на 7-летнем бэктесте (с реальным фандингом) перпы для лонгов и шортов
+        # экономят 50% комиссий (2/5 bps против 4/10 bps на споте) и дают +0.19 Sharpe / +3.3% CAGR.
+        # На спот откатываемся только если перпы выключены или у монеты нет перп-контракта.
+        perp_sym = self.hub.perp_symbol(sig.symbol) if self.cfg.instruments.perp else None
+        if sig.strategy_id == "funding_carry" or sig.direction == "short" or not self.cfg.instruments.spot:
+            inst, exec_sym = "perp", perp_sym
+        elif perp_sym is not None:
+            inst, exec_sym = "perp", perp_sym
+        else:
+            inst, exec_sym = "spot", sig.symbol
         cluster = self.universe.clusters.get(sig.symbol, "") if self.universe else ""
         if exec_sym is None:
             acct.stats["rejected"] += 1
@@ -1387,8 +1398,9 @@ class TradingEngine:
         ctx.macro_1d = self._last_macro_1d
         ctx.storm_active = self._storm_active
         ctx.pump_active = self._pump_active
+        ctx.btc_ret_72h_pct = self._btc_ret_72h_pct
         ctx.regime_risk_mult = (
-            self._v2_regime_multiplier(sig.strategy_id, ctx.v2_regime, ctx.macro_1d)
+            self._v2_regime_multiplier(sig.strategy_id, ctx.v2_regime, ctx.macro_1d, sig.direction)
             if (acct.feature_enabled("v2_regime_matrix") and not sig.benchmark)
             else 1.0
         )

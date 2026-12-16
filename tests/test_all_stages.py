@@ -824,6 +824,104 @@ def test_v313_perp_mark_prices_update_and_stop_trigger(tmp_path):
     db.close()
 
 
+def test_v320_perp_longs_vs_stress_shorts_btc72_guard_and_copy_risk(tmp_path):
+    """v3.2.0: Perp-First для лонгов, VolSqueeze SHORT 0.5x в macro_stress, блок лонгов XSec/Copy при BTC 72h <= -6%,
+    снятие обходов copy_hyperliquid (storm/stress/no scale_in/hybrid 0.25/partial TP) и отключение MetaLabeler."""
+    import asyncio
+    import json
+    from bot.accounts import ensure_default_accounts
+    from bot.engine import TradingEngine
+    from bot.exchange.fake import FakeExchange
+    from bot.market.universe import UniverseResult
+    from bot.simulate import sim_settings
+
+    # 1) _v2_regime_multiplier: VolSqueeze SHORT разрешён на 0.5x в macro_stress, LONG заблокирован;
+    #    copy_hyperliquid режется до 0.5x в macro_stress.
+    cfg = sim_settings(Settings(storage={"db_path": str(tmp_path / "v320.db")}))
+    db = Database(cfg.storage.db_path)
+    t_now = [1_800_000_000.0]
+    ex = FakeExchange(clock=lambda: t_now[0], days=5)
+
+    async def no_sleep(_s):
+        pass
+
+    eng = TradingEngine(cfg, db, ex, clock=lambda: t_now[0], sleep=no_sleep)
+    eng.universe = UniverseResult(["BTC/USDT", "SOL/USDT"], {"BTC/USDT": "c0", "SOL/USDT": "c1"}, {}, t_now[0])
+    assert eng._v2_regime_multiplier("vol_squeeze_breakout", "TRENDING", "macro_stress", "short") == pytest.approx(0.5)
+    assert eng._v2_regime_multiplier("vol_squeeze_breakout", "TRENDING", "macro_stress", "long") == 0.0
+    assert eng._v2_regime_multiplier("copy_hyperliquid", "TRENDING", "macro_stress", "long") == pytest.approx(0.5)
+    assert eng._v2_regime_multiplier("copy_hyperliquid", "TRENDING", "bull_trend", "long") == pytest.approx(1.0)
+
+    # 2) RiskEngine: BTC 72h <= -6% блокирует LONG для cross_sectional_momentum и copy_hyperliquid (но НЕ SHORT);
+    #    storm_pause_longs теперь действует и на copy_hyperliquid!
+    acct = eng.get_account("main")
+    prices = {"HYPE/USDT": 64.0, "BTC/USDT": 43000.0}
+    ctx_down72 = MarketContext(
+        symbol="HYPE/USDT", price=64.0, atr=1.2, spread_bps=2.0, data_age_sec=1.0,
+        depth_usd=500000.0, instrument="perp", obi=0.1, basis_bps=0.0,
+        storm_active=False, btc_ret_72h_pct=-10.5,
+    )
+    sig_xsec_l = Signal(strategy_id="cross_sectional_momentum", symbol="HYPE/USDT", direction="long", confidence=0.65, stop_atr_mult=2.2, take_atr_mult=3.8)
+    dec_xl = acct.risk.evaluate(sig_xsec_l, ctx_down72, prices)
+    assert not dec_xl.approved and any("btc_72h_downtrend_no_longs" in r for r in dec_xl.reasons)
+
+    sig_xsec_s = Signal(strategy_id="cross_sectional_momentum", symbol="HYPE/USDT", direction="short", confidence=0.65, stop_atr_mult=2.2, take_atr_mult=3.8)
+    dec_xs = acct.risk.evaluate(sig_xsec_s, ctx_down72, prices)
+    assert dec_xs.approved
+
+    sig_copy_l = Signal(strategy_id="copy_hyperliquid", symbol="HYPE/USDT", direction="long", confidence=0.70, stop_atr_mult=2.0, take_atr_mult=3.5)
+    dec_cl = acct.risk.evaluate(sig_copy_l, ctx_down72, prices)
+    assert not dec_cl.approved and any("btc_72h_downtrend_no_longs" in r for r in dec_cl.reasons)
+
+    ctx_storm = MarketContext(
+        symbol="HYPE/USDT", price=64.0, atr=1.2, spread_bps=2.0, data_age_sec=1.0,
+        depth_usd=500000.0, instrument="perp", obi=0.1, basis_bps=0.0,
+        storm_active=True, btc_ret_72h_pct=-4.0,
+    )
+    dec_cs = acct.risk.evaluate(sig_copy_l, ctx_storm, prices)
+    assert not dec_cs.approved and "storm_pause_longs" in dec_cs.reasons
+
+    # 3) Perp-First: лонг-сигнал открывается на перпе (когда перп-контракт доступен)
+    async def check_perp_long():
+        await eng.refresh_data()
+        await eng.update_marks()
+        eng._btc_ret_72h_pct = 0.0
+        eng._storm_active = False
+        eng._last_macro_1d = "bull_trend"
+        sig_l = Signal(strategy_id="cross_sectional_momentum", symbol="SOL/USDT", direction="long", confidence=0.65, stop_atr_mult=2.2, take_atr_mult=3.8)
+        await eng._handle_signal_for(acct, sig_l, t_now[0])
+        pos_list = [p for p in acct.pf.positions.values() if p.symbol == "SOL/USDT"]
+        assert len(pos_list) == 1 and pos_list[0].instrument == "perp" and pos_list[0].exec_symbol == "SOL/USDT:USDT"
+
+    asyncio.run(check_perp_long())
+
+    # 4) HyperliquidCopySource: добор (scale_in) существующего лонга больше НЕ считается новым голосом
+    src = HyperliquidCopySource(tracked_max=5, min_consensus=3, consensus_window_min=240, signal_cooldown_hours=12.0)
+    src.tracked = [{"addr": f"0xwhale{i:02d}bbbb"} for i in range(1, 5)]
+    states = {t["addr"]: {"ZEC": 10.0} for t in src.tracked}
+    src.fetch_positions = lambda addr: dict(states[addr])
+    assert src.poll_signals(1_800_000_000.0) == []
+    # Все 4 кита усредняют/доливают уже открытый лонг ZEC на +50% -> сигналов быть НЕ должно
+    for a in states:
+        states[a]["ZEC"] = 15.0
+    assert src.poll_signals(1_800_000_600.0) == []
+
+    # 5) Вес copy_hyperliquid в гибриде снижен до 0.25, а миграция v3.2.0 отключает meta_labeling
+    assert eng.get_account("alpha_plus_copy").pf.weight("copy_hyperliquid") == pytest.approx(0.25)
+    assert eng.get_account("copytrading_live").pf.weight("copy_hyperliquid") == pytest.approx(1.0)
+    assert eng.feature_enabled("meta_labeling", "main") is False
+    assert eng.feature_enabled("storm_mode", "copytrading_live") is True
+    assert eng.feature_enabled("v2_regime_matrix", "copytrading_live") is True
+
+    # Повторный запуск ensure_default_accounts не перетирает ручные изменения после миграции v3.2.0
+    eng.set_feature("meta_labeling", True, "main")
+    ensure_default_accounts(db, cfg, [s.id for s in eng.strategies])
+    row_main = db.one("SELECT features_json FROM accounts WHERE id='main'")
+    assert json.loads(row_main["features_json"])["meta_labeling"] is True
+    db.close()
+
+
+
 
 
 

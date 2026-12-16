@@ -96,7 +96,7 @@ features:
   vol_targeting: true
   meso_cycles: true
   storm_mode: true
-  meta_labeling: true
+  meta_labeling: false
   ai_review: false
   copytrading: true
   min_edge_to_cost: 3.0
@@ -109,6 +109,8 @@ features:
   storm_risk_scale: 0.75
   storm_pause_longs: true
   storm_pause_shorts: true
+  xsec_block_long_btc_drop_72h_pct: 6.0
+  vs_short_stress_mult: 0.5
   meta_label_min_trades: 40
 
 ai:

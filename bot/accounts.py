@@ -56,7 +56,7 @@ def default_account_specs() -> list[AccountSpec]:
         "vol_targeting": True,
         "meso_cycles": True,
         "storm_mode": True,
-        "meta_labeling": True,
+        "meta_labeling": False,
         "ai_review": False,
         "copytrading": False,
     }
@@ -91,17 +91,17 @@ def default_account_specs() -> list[AccountSpec]:
         AccountSpec(
             id="copytrading_live",
             name="Hyperliquid Копитрейдинг (чистый forward-тест)",
-            description="Изолированный тест согласованных входов топ-трейдеров Hyperliquid (невозможно бэктестировать на истории) с жёстким RiskEngine, Maker-First и стоп-краном.",
+            description="Изолированный тест согласованных входов топ-трейдеров Hyperliquid с жёстким RiskEngine, Perp-First, Maker-First, StormDetector, 0.5x в macro_stress и стоп-краном.",
             weight_mode="fixed",
             weights=dict(COPY_ONLY_WEIGHTS),
             feature_overrides={
                 **alpha_base_feats,
-                "v2_regime_matrix": False,
+                "v2_regime_matrix": True,
                 "mtf_filter": False,
                 "indirect_filters": False,
                 "cross_sectional_momentum": False,
                 "meso_cycles": False,
-                "storm_mode": False,
+                "storm_mode": True,
                 "copytrading": True,
             },
             sort_order=3,
@@ -169,11 +169,12 @@ def ensure_default_accounts(db: Database, cfg: Settings, strategy_ids: list[str]
 
     existing = {r["id"]: r for r in db.query("SELECT * FROM accounts")}
     base_feats = cfg.features.toggle_dict()
+    need_v320_mig = db.get_meta("migration:v320_features") != "1"
 
     with db.tx():
         for spec in default_account_specs():
             if spec.id in existing:
-                # Бесшовная миграция новых флагов (например, storm_mode v3.1) без сброса истории и ручных правок
+                # Бесшовная миграция новых флагов (например, storm_mode v3.1 / v3.2) без сброса истории и ручных правок
                 try:
                     cur_feats = json.loads(existing[spec.id].get("features_json") or "{}")
                 except Exception:
@@ -183,6 +184,17 @@ def ensure_default_accounts(db: Database, cfg: Settings, strategy_ids: list[str]
                     if fk in base_feats and fk not in cur_feats:
                         cur_feats[fk] = bool(fval)
                         changed = True
+                if need_v320_mig:
+                    # Однократная миграция v3.2.0: отключаем доказанно вредный meta_labeling (OOS Sh 1.47 -> 0.32)
+                    # и включаем storm_mode + v2_regime_matrix для защиты copytrading_live в macro_stress/обвалах
+                    if cur_feats.get("meta_labeling") is not False:
+                        cur_feats["meta_labeling"] = False
+                        changed = True
+                    if spec.id == "copytrading_live":
+                        for fk in ("storm_mode", "v2_regime_matrix"):
+                            if cur_feats.get(fk) is not True:
+                                cur_feats[fk] = True
+                                changed = True
                 if changed:
                     db.execute(
                         "UPDATE accounts SET features_json=? WHERE id=?",
@@ -212,5 +224,7 @@ def ensure_default_accounts(db: Database, cfg: Settings, strategy_ids: list[str]
                     spec.sort_order,
                 ),
             )
+        if need_v320_mig:
+            db.set_meta("migration:v320_features", "1")
 
     return db.query("SELECT * FROM accounts ORDER BY sort_order ASC, id ASC")

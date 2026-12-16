@@ -113,8 +113,8 @@ class FeaturesCfg(BaseModel):
     vol_targeting: bool = True
     meso_cycles: bool = True
     storm_mode: bool = True
-    # Этап C — лёгкий ML (Meta-Labeling)
-    meta_labeling: bool = True
+    # Этап C — лёгкий ML (Meta-Labeling; выкл. по умолчанию в v3.2.0: на 7-летнем WF режет OOS Sharpe 1.47 -> 0.32)
+    meta_labeling: bool = False
     # Внешние контуры
     ai_review: bool = False
     copytrading: bool = True
@@ -129,6 +129,8 @@ class FeaturesCfg(BaseModel):
     storm_risk_scale: float = 0.75
     storm_pause_longs: bool = True
     storm_pause_shorts: bool = True
+    xsec_block_long_btc_drop_72h_pct: float = 6.0
+    vs_short_stress_mult: float = 0.50
     meta_label_min_trades: int = 40
 
     def toggle_dict(self) -> dict[str, bool]:

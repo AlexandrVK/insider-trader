@@ -90,6 +90,7 @@ class RiskEngine:
             "mtf_trend": ctx.mtf_trend,
             "storm_active": ctx.storm_active,
             "pump_active": ctx.pump_active,
+            "btc_ret_72h_pct": round(ctx.btc_ret_72h_pct, 2),
             "ml_prob": ctx.ml_prob,
             "ml_scale": round(ctx.ml_scale, 3),
             "ml_features": dict(ctx.ml_features) if ctx.ml_features else {},
@@ -135,15 +136,25 @@ class RiskEngine:
         if any(p.symbol == sig.symbol for p in pf.positions.values()):
             why.append("position_already_open")
 
-        # v3.1/v3.1.1 Двусторонний StormDetector (SW2+NoLongs + E1b):
-        # - в обвал (-5%/12ч) блокируем новые LONG и открываем 5-й штормовой слот под cascade_ignition;
-        # - в вертикальный памп (+5%/12ч) блокируем новые SHORT (защита от шорт-сквиза).
+        # v3.1/v3.2 Двусторонний StormDetector (SW2+NoLongs + E1b) + защита от лонгов в затяжном даунтренде BTC (72ч):
+        # - в обвал (-5%/12ч) блокируем новые LONG (включая copy_hyperliquid) и открываем 5-й штормовой слот под cascade_ignition;
+        # - в вертикальный памп (+5%/12ч) блокируем новые SHORT (защита от шорт-сквиза);
+        # - при падении BTC <= -6% за 72ч блокируем одиночные LONG у cross_sectional_momentum и copy_hyperliquid.
         is_storm_strat = sig.strategy_id == "cascade_ignition"
-        if feat.storm_mode and not sig.benchmark and sig.strategy_id != "copy_hyperliquid":
+        if feat.storm_mode and not sig.benchmark:
             if ctx.storm_active and feat.storm_pause_longs and side > 0:
                 why.append("storm_pause_longs")
             if ctx.pump_active and feat.storm_pause_shorts and side < 0:
                 why.append("storm_pause_shorts")
+        if (
+            (feat.storm_mode or feat.v2_regime_matrix)
+            and not sig.benchmark
+            and side > 0
+            and sig.strategy_id in ("cross_sectional_momentum", "copy_hyperliquid")
+            and feat.xsec_block_long_btc_drop_72h_pct > 0
+            and ctx.btc_ret_72h_pct <= -abs(feat.xsec_block_long_btc_drop_72h_pct)
+        ):
+            why.append(f"btc_72h_downtrend_no_longs: {ctx.btc_ret_72h_pct:+.1f}% <= -{abs(feat.xsec_block_long_btc_drop_72h_pct):.1f}%")
         max_pos_eff = r.max_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
         max_same_dir_eff = r.max_same_dir_positions + (1 if (is_storm_strat and feat.storm_mode) else 0)
         if len(pf.positions) >= max_pos_eff:

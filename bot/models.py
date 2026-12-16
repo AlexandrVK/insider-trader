@@ -157,6 +157,7 @@ class MarketContext:
     mtf_trend: int = 0
     storm_active: bool = False
     pump_active: bool = False
+    btc_ret_72h_pct: float = 0.0
     ml_scale: float = 1.0
     ml_prob: Optional[float] = None
     ml_features: dict = field(default_factory=dict)
