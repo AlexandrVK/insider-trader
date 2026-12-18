@@ -198,6 +198,225 @@ def build_accounts_leaderboard(db: Database, cfg: Settings, live_equities: Optio
     return out
 
 
+def build_daily_delta(
+    db: Database,
+    cfg: Settings,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    now: Optional[float] = None,
+    window_hours: float = 24.0,
+    live_equities: Optional[dict[str, float]] = None,
+    live_open_positions: Optional[list[dict]] = None,
+    live_open_counts: Optional[dict[str, int]] = None,
+) -> dict:
+    """Строит сводку изменений за последние N часов (по умолчанию 24ч) для основного счёта и всей Арены."""
+    now = now or time.time()
+    cutoff = now - float(window_hours) * 3600.0
+    primary_aid = (account_id or DEFAULT_ACCOUNT_ID).strip() or DEFAULT_ACCOUNT_ID
+
+    accts = db.query("SELECT * FROM accounts ORDER BY sort_order ASC, id ASC")
+    if not accts:
+        accts = [{
+            "id": DEFAULT_ACCOUNT_ID,
+            "name": "Основной",
+            "enabled": 1,
+        }]
+
+    arena_rows: list[dict] = []
+    primary_closed_rows: list[dict] = []
+
+    for a in accts:
+        aid = a["id"]
+        ps = db.one("SELECT initial_capital, cash FROM portfolio_state WHERE account_id=?", (aid,))
+        eq0 = float(ps["initial_capital"]) if (ps and ps.get("initial_capital")) else cfg.capital.initial_usdt
+
+        snap_before = db.one(
+            "SELECT ts, equity FROM snapshots WHERE account_id=? AND ts <= ? ORDER BY ts DESC LIMIT 1",
+            (aid, cutoff),
+        )
+        if snap_before and snap_before.get("equity") is not None:
+            eq_prev = float(snap_before["equity"])
+            baseline_ts = float(snap_before["ts"])
+            baseline_source = "snapshot_24h"
+        else:
+            eq_prev = eq0
+            baseline_ts = None
+            baseline_source = "initial_capital"
+
+        if live_equities and aid in live_equities:
+            eq_now = float(live_equities[aid])
+        else:
+            snap_latest = db.one(
+                "SELECT equity FROM snapshots WHERE account_id=? ORDER BY ts DESC LIMIT 1",
+                (aid,),
+            )
+            if snap_latest and snap_latest.get("equity") is not None:
+                eq_now = float(snap_latest["equity"])
+            elif ps and ps.get("cash") is not None:
+                eq_now = float(ps["cash"])
+            else:
+                eq_now = eq0
+
+        ret_now = (eq_now / eq0 - 1.0) * 100.0 if eq0 > 0 else 0.0
+        ret_prev = (eq_prev / eq0 - 1.0) * 100.0 if eq0 > 0 else 0.0
+        delta_eq = eq_now - eq_prev
+        delta_ret_pct = (eq_now / eq_prev - 1.0) * 100.0 if eq_prev > 0 else 0.0
+        delta_ret_pp = ret_now - ret_prev
+
+        bets_24h = db.query(
+            "SELECT exit_ts, symbol, instrument, side, strategy_id, ai_assisted, regime, "
+            "entry_px, exit_px, pnl, pnl_pct, fees, funding, mae_pct, mfe_pct, exit_reason "
+            "FROM bets WHERE status='closed' AND account_id=? AND exit_ts >= ? ORDER BY exit_ts DESC",
+            (aid, cutoff),
+        )
+        n_closed = len(bets_24h)
+        wins = sum(1 for b in bets_24h if float(b.get("pnl") or 0.0) > 0.0)
+        losses = n_closed - wins
+        realized_pnl_24h = sum(float(b.get("pnl") or 0.0) for b in bets_24h)
+        fees_24h = sum(float(b.get("fees") or 0.0) for b in bets_24h)
+        funding_24h = sum(float(b.get("funding") or 0.0) for b in bets_24h)
+        gross_pnl_24h = realized_pnl_24h + fees_24h + funding_24h
+        win_rate_24h = round((wins / n_closed) * 100.0, 1) if n_closed > 0 else None
+
+        if aid == primary_aid:
+            primary_closed_rows = bets_24h[:50]
+
+        if live_open_counts and aid in live_open_counts:
+            open_now = int(live_open_counts[aid])
+        else:
+            open_row = db.one("SELECT COUNT(*) AS n FROM positions WHERE status='open' AND account_id=?", (aid,))
+            open_now = int(open_row["n"] if open_row else 0)
+
+        if aid == primary_aid and live_open_positions is not None:
+            new_open_24h = sum(1 for p in live_open_positions if float(p.get("entry_ts") or 0.0) >= cutoff)
+        else:
+            new_open_row = db.one(
+                "SELECT COUNT(*) AS n FROM positions WHERE status='open' AND account_id=? AND entry_ts >= ?",
+                (aid, cutoff),
+            )
+            new_open_24h = int(new_open_row["n"] if new_open_row else 0)
+
+        arena_rows.append({
+            "id": aid,
+            "name": a.get("name") or aid,
+            "enabled": bool(a.get("enabled", 1)),
+            "equity_prev": round(eq_prev, 2),
+            "equity_now": round(eq_now, 2),
+            "delta_equity": round(delta_eq, 2),
+            "delta_return_pct": round(delta_ret_pct, 3),
+            "delta_return_pp": round(delta_ret_pp, 3),
+            "return_pct_prev": round(ret_prev, 3),
+            "return_pct_now": round(ret_now, 3),
+            "realized_pnl_24h": round(realized_pnl_24h, 2),
+            "gross_pnl_24h": round(gross_pnl_24h, 2),
+            "fees_24h": round(fees_24h, 2),
+            "funding_24h": round(funding_24h, 2),
+            "closed_trades_24h": n_closed,
+            "wins_24h": wins,
+            "losses_24h": losses,
+            "win_rate_24h": win_rate_24h,
+            "new_open_positions_24h": new_open_24h,
+            "open_positions": open_now,
+            "baseline_ts": baseline_ts,
+            "baseline_source": baseline_source,
+        })
+
+    # Вычисляем изменение места (ранга) в Арене за последние 24ч
+    prev_order = sorted(arena_rows, key=lambda x: (-x["return_pct_prev"], x["id"]))
+    now_order = sorted(arena_rows, key=lambda x: (-x["return_pct_now"], x["id"]))
+    prev_ranks = {r["id"]: idx + 1 for idx, r in enumerate(prev_order)}
+    now_ranks = {r["id"]: idx + 1 for idx, r in enumerate(now_order)}
+    for r in arena_rows:
+        r["rank_prev"] = prev_ranks.get(r["id"], 1)
+        r["rank_now"] = now_ranks.get(r["id"], 1)
+        r["rank_delta"] = r["rank_prev"] - r["rank_now"]
+
+    # Сортируем таблицу динамики 24ч по доходности за 24ч (убывание)
+    arena_rows.sort(key=lambda x: (-x["delta_return_pct"], -x["return_pct_now"], x["id"]))
+
+    primary_row = next((r for r in arena_rows if r["id"] == primary_aid), arena_rows[0] if arena_rows else {})
+
+    # Новые открытые позиции за 24ч по основному счёту
+    if live_open_positions is not None:
+        opened_positions_24h = [
+            p for p in live_open_positions if float(p.get("entry_ts") or 0.0) >= cutoff
+        ]
+    else:
+        pos_rows = db.query(
+            "SELECT symbol, instrument, side, strategy_id, entry_px, stop_px, take_px, entry_ts "
+            "FROM positions WHERE status='open' AND account_id=? AND entry_ts >= ? ORDER BY entry_ts DESC",
+            (primary_aid, cutoff),
+        )
+        opened_positions_24h = [
+            {
+                "symbol": p["symbol"],
+                "instrument": p["instrument"],
+                "side": "LONG" if int(p["side"] or 0) > 0 else "SHORT",
+                "strategy_id": p["strategy_id"],
+                "entry_px": round(float(p["entry_px"] or 0.0), 6),
+                "mark_px": round(float(p["entry_px"] or 0.0), 6),
+                "stop_px": round(float(p["stop_px"] or 0.0), 6),
+                "take_px": round(float(p["take_px"] or 0.0), 6) if p.get("take_px") else 0,
+                "upnl": 0.0,
+                "entry_ts": p["entry_ts"],
+            }
+            for p in pos_rows
+        ]
+
+    # Отклонённые сигналы за 24ч
+    rej_rows = db.query(
+        "SELECT ts, symbol, side, strategy_id, reasons_json "
+        "FROM rejected_signals WHERE account_id=? AND ts >= ? ORDER BY ts DESC",
+        (primary_aid, cutoff),
+    )
+    rej_counter: Counter = Counter()
+    recent_rej_24h: list[dict] = []
+    for r in rej_rows:
+        try:
+            reasons_list = json.loads(r["reasons_json"] or "[]")
+        except Exception:
+            reasons_list = []
+        for reason in reasons_list:
+            rej_counter[str(reason).split(":")[0].strip() or "other"] += 1
+        if len(recent_rej_24h) < 15:
+            recent_rej_24h.append({
+                "ts": r["ts"],
+                "symbol": r["symbol"],
+                "side": r["side"],
+                "strategy_id": r["strategy_id"],
+                "reasons": ", ".join(str(x) for x in reasons_list),
+            })
+
+    # Риск-события за 24ч
+    ev_rows = db.query(
+        "SELECT ts, kind, detail_json FROM risk_events WHERE account_id=? AND ts >= ? ORDER BY ts DESC",
+        (primary_aid, cutoff),
+    )
+    risk_events_24h = [
+        {"ts": e["ts"], "kind": e["kind"], "detail": (e["detail_json"] or "")[:160]}
+        for e in ev_rows[:20]
+    ]
+
+    primary_summary = dict(primary_row)
+    primary_summary.update({
+        "closed_trades": primary_closed_rows,
+        "opened_positions": opened_positions_24h,
+        "rejected_24h_count": len(rej_rows),
+        "rejected_by_reason": [{"reason": k, "count": v} for k, v in rej_counter.most_common(10)],
+        "recent_rejected": recent_rej_24h,
+        "risk_events_24h_count": len(ev_rows),
+        "risk_events": risk_events_24h,
+    })
+
+    return {
+        "window_hours": window_hours,
+        "from_ts": round(cutoff, 3),
+        "to_ts": round(now, 3),
+        "account_id": primary_aid,
+        "primary": primary_summary,
+        "arena": arena_rows,
+    }
+
+
 def build_report(
     db: Database,
     cfg: Settings,

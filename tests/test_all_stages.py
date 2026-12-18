@@ -921,6 +921,105 @@ def test_v320_perp_longs_vs_stress_shorts_btc72_guard_and_copy_risk(tmp_path):
     db.close()
 
 
+def test_build_daily_delta_separates_24h_from_global(tmp_path):
+    from bot.accounts import ensure_default_accounts
+    from bot.report import build_daily_delta
+
+    cfg = sim_settings(Settings())
+    cfg.storage.db_path = str(tmp_path / "daily_delta.db")
+    db = Database(cfg.storage.db_path)
+    ensure_default_accounts(db, cfg, ["vol_squeeze_breakout", "cross_sectional_momentum", "flat"])
+
+    now = 1_800_100_000.0
+    t_old = now - 48 * 3600.0
+    t_base = now - 25 * 3600.0
+    t_recent = now - 6 * 3600.0
+
+    for aid, eq_prev, eq_now in [("main", 10000.0, 9950.0), ("copytrading_live", 10100.0, 10250.0)]:
+        db.execute(
+            "INSERT OR REPLACE INTO portfolio_state (account_id, cash, initial_capital, peak_equity, halted, updated_ts) "
+            "VALUES (?, ?, 10000.0, ?, 0, ?)",
+            (aid, eq_now, max(10000.0, eq_now), now),
+        )
+        db.execute(
+            "INSERT INTO snapshots (account_id, ts, equity, cash, exposure, drawdown, strategy_pnl_json) VALUES (?, ?, ?, ?, 0, 0, '{}')",
+            (aid, t_base, eq_prev, eq_prev),
+        )
+        db.execute(
+            "INSERT INTO snapshots (account_id, ts, equity, cash, exposure, drawdown, strategy_pnl_json) VALUES (?, ?, ?, ?, 0, 0, '{}')",
+            (aid, now - 300.0, eq_now, eq_now),
+        )
+
+    # Старая сделка (48ч назад — не должна попасть в 24ч) и свежие сделки (6ч назад)
+    db.execute(
+        "INSERT INTO bets (id, ts, symbol, instrument, side, strategy_id, benchmark, ai_assisted, regime, "
+        "entry_px, exit_px, exit_ts, exit_reason, status, pnl, pnl_pct, fees, funding, mae_pct, mfe_pct, account_id) "
+        "VALUES ('b_old', ?, 'BTC/USDT', 'perp', 'long', 'copy_hyperliquid', 0, 0, 'trend', 90000, 91000, ?, 'take_profit', 'closed', 100.0, 1.0, 1.0, 0.0, 0.2, 1.2, 'copytrading_live')",
+        (t_old - 3600, t_old),
+    )
+    db.execute(
+        "INSERT INTO bets (id, ts, symbol, instrument, side, strategy_id, benchmark, ai_assisted, regime, "
+        "entry_px, exit_px, exit_ts, exit_reason, status, pnl, pnl_pct, fees, funding, mae_pct, mfe_pct, account_id) "
+        "VALUES ('b_new1', ?, 'ETH/USDT', 'perp', 'long', 'copy_hyperliquid', 0, 0, 'trend', 3000, 3150, ?, 'take_profit', 'closed', 180.0, 2.0, 2.0, 0.5, 0.3, 2.4, 'copytrading_live')",
+        (t_recent - 3600, t_recent),
+    )
+    db.execute(
+        "INSERT INTO bets (id, ts, symbol, instrument, side, strategy_id, benchmark, ai_assisted, regime, "
+        "entry_px, exit_px, exit_ts, exit_reason, status, pnl, pnl_pct, fees, funding, mae_pct, mfe_pct, account_id) "
+        "VALUES ('b_new2', ?, 'SOL/USDT', 'perp', 'short', 'copy_hyperliquid', 0, 0, 'range', 200, 204, ?, 'stop_loss', 'closed', -30.0, -0.5, 1.0, 0.0, 0.8, 0.1, 'copytrading_live')",
+        (t_recent - 1800, t_recent + 600),
+    )
+    db.execute(
+        "INSERT INTO rejected_signals (id, ts, strategy_id, symbol, side, reasons_json, account_id) VALUES ('r_old', ?, 'copy_hyperliquid', 'BTC/USDT', 'long', '[\"fee_edge: low\"]', 'copytrading_live')",
+        (t_old,),
+    )
+    db.execute(
+        "INSERT INTO rejected_signals (id, ts, strategy_id, symbol, side, reasons_json, account_id) VALUES ('r_new', ?, 'copy_hyperliquid', 'ETH/USDT', 'long', '[\"storm_pause_longs: active\"]', 'copytrading_live')",
+        (t_recent,),
+    )
+    db.execute(
+        "INSERT INTO risk_events (id, ts, kind, detail_json, account_id) VALUES ('e_new', ?, 'storm_pause', '{\"btc_12h\": -6.1}', 'copytrading_live')",
+        (t_recent,),
+    )
+
+    live_open = [
+        {"symbol": "HYPE/USDT", "instrument": "perp", "side": "LONG", "strategy_id": "copy_hyperliquid",
+         "entry_px": 50.0, "mark_px": 51.0, "stop_px": 48.0, "take_px": 55.0, "upnl": 20.0, "entry_ts": t_recent},
+        {"symbol": "AVAX/USDT", "instrument": "perp", "side": "SHORT", "strategy_id": "copy_hyperliquid",
+         "entry_px": 30.0, "mark_px": 29.5, "stop_px": 32.0, "take_px": 27.0, "upnl": 10.0, "entry_ts": t_old},
+    ]
+
+    delta = build_daily_delta(
+        db, cfg, account_id="copytrading_live", now=now,
+        live_equities={"main": 9950.0, "copytrading_live": 10250.0},
+        live_open_positions=live_open,
+        live_open_counts={"main": 0, "copytrading_live": 2},
+    )
+    p = delta["primary"]
+    assert p["id"] == "copytrading_live"
+    assert p["baseline_source"] == "snapshot_24h"
+    assert p["equity_prev"] == pytest.approx(10100.0)
+    assert p["equity_now"] == pytest.approx(10250.0)
+    assert p["delta_equity"] == pytest.approx(150.0)
+    assert p["closed_trades_24h"] == 2
+    assert p["wins_24h"] == 1 and p["losses_24h"] == 1 and p["win_rate_24h"] == pytest.approx(50.0)
+    assert p["realized_pnl_24h"] == pytest.approx(150.0)
+    assert p["fees_24h"] == pytest.approx(3.0)
+    assert len(p["closed_trades"]) == 2
+    assert p["new_open_positions_24h"] == 1
+    assert len(p["opened_positions"]) == 1 and p["opened_positions"][0]["symbol"] == "HYPE/USDT"
+    assert p["rejected_24h_count"] == 1 and p["rejected_by_reason"][0]["reason"] == "storm_pause_longs"
+    assert p["risk_events_24h_count"] == 1 and p["risk_events"][0]["kind"] == "storm_pause"
+
+    # Арена отсортирована по 24ч доходности: copytrading_live выше main
+    arena_by_id = {r["id"]: r for r in delta["arena"]}
+    assert delta["arena"][0]["id"] == "copytrading_live"
+    assert arena_by_id["main"]["delta_equity"] == pytest.approx(-50.0)
+    assert arena_by_id["copytrading_live"]["rank_now"] == 1
+    db.close()
+
+
+
 
 
 

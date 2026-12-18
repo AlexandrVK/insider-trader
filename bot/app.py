@@ -20,7 +20,7 @@ from .exchange.hub import ExchangeHub, NoExchangeAvailable, autoselect, probe_su
 from .logging_setup import setup_logging
 from .market.feeds import PriceStream
 from .monitoring import heartbeat_loop
-from .report import build_accounts_leaderboard, build_report
+from .report import build_accounts_leaderboard, build_daily_delta, build_report
 from .storage_s3 import S3SyncManager, is_render, s3_backup_loop
 from .supervisor import Supervisor
 from .web import run_web_server
@@ -267,12 +267,28 @@ async def run_bot(cfg: Settings, *, hub_factory=None, clock=time.time, stop: Opt
             (aid,),
         )
         leaderboard = _live_leaderboard(eng)
+        live_eq = {k: a.equity(eng.prices) for k, a in eng.accounts.items()} if eng else None
+        live_open = {k: len(a.pf.positions) for k, a in eng.accounts.items()} if eng else None
+        delta_24h = build_daily_delta(
+            db,
+            cfg,
+            account_id=aid,
+            live_equities=live_eq,
+            live_open_positions=st.get("open_positions") or [],
+            live_open_counts=live_open,
+        )
+        if eng is not None:
+            for row in delta_24h.get("arena", []):
+                a = eng.accounts.get(row["id"])
+                if a is not None:
+                    row["enabled"] = a.enabled
         return {
             "version": __version__,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "account_id": aid,
             "status": st,
             "leaderboard": leaderboard,
+            "delta_24h": delta_24h,
             "report": {
                 "verdict_category": rep["verdict_category"],
                 "verdict": rep["verdict"],
